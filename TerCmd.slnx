@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/TerCmd.Contracts/TerCmd.Contracts.csproj" />
+  <Project Path="src/TerCmd.Host/TerCmd.Host.csproj" />
+  <Project Path="src/TerCmd.Shell/TerCmd.Shell.csproj" />
+</Solution>

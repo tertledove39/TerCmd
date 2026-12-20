@@ -1,0 +1,194 @@
+# TerCmd
+
+AI 增强的全屏半透明命令台：双击 `~` 唤出、ESC 隐藏，用 PowerShell 语法组合命令，用 `ai` 把自然语言变成**强类型对象**继续走管道。
+
+> 状态：M0–M3 纵向切片可运行（覆盖层 + 字符网格终端 + 托管 PowerShell 7.6 + `ai` 强类型对象），常驻后台、`~~` 秒显、ESC 收回、会话不丢。
+
+## 构建与运行
+
+```powershell
+# 构建
+dotnet build TerCmd.slnx
+
+# 或一键：杀掉旧实例 -> 构建 -> 启动（启动时展开终端，便于确认）
+.\scripts\run.ps1
+```
+
+无头模式（脚本/CI 可调用）：
+
+```powershell
+$hostExe = "src\TerCmd.Shell\bin\Debug\net10.0-windows\host\TerCmd.Host.exe"
+& $hostExe run "Get-ChildItem | Select-Object -First 5"
+& $hostExe run "ai '给这个目录起个名字' -As @{ Name='string'; Reason='string' } | ConvertTo-Json"
+```
+
+首次运行会生成 `%APPDATA%\TerCmd\config.json`、`history.txt`、`shell.log`。
+
+## 环境要求
+
+- Windows 10 1809+ / Windows 11
+- .NET 10 SDK（`dotnet --list-sdks` 可见 10.x）
+- 无需单独安装 PowerShell：后端通过 `Microsoft.PowerShell.SDK 7.6.10` 进程内托管（本机装有 pwsh 7.6 时可直接复用其模块目录）
+
+## 启动与唤出
+
+```powershell
+# 启动（会在桌面弹出终端，便于确认已启动；ESC 即隐藏到后台）
+.\scripts\run.ps1
+
+# 创建桌面快捷方式「TerCmd 唤出」（一键唤出，最可靠）
+.\scripts\install-shortcut.ps1
+```
+
+应用是**常驻后台**的：启动后进程不会退出，句柄与终端会话一直保留。
+
+唤出方式（任选其一）：
+
+| 方式 | 说明 |
+|---|---|
+| 双击 `~` | 全局，无需聚焦；两次按下间隔 ≤700ms |
+| `Ctrl+Alt+Space` | 备用全局热键（`Ctrl+Alt+T` 被占用时自动选择空闲组合，实际组合见托盘气泡/`shell.log`） |
+| 双击桌面「TerCmd 唤出」 | 最可靠：无论热键是否生效都能唤出；重复双击不会新开进程 |
+| 再次运行 exe / `run.ps1` | 会通知已驻留实例显示终端，然后自身退出 |
+
+`ESC` 隐藏到后台；隐藏后桌面完全恢复，终端历史、cwd、PowerShell 会话全部保留。
+
+## 操作
+
+| 按键 | 作用 |
+|---|---|
+| 双击 `~` / `Ctrl+Alt+Space` | 立刻唤出覆盖层 |
+| `ESC` | 隐藏到后台（会话完全保留） |
+| `Enter` | 执行命令 |
+| `↑` / `↓` | 历史命令 |
+| `Ctrl+C` | 取消正在执行的命令 / 清空输入 / 复制选区 |
+| `Ctrl+Shift+C` | 复制选中文本 |
+| `Ctrl+V` | 粘贴（多行折叠为空格） |
+| `Ctrl+L` / `clr` / `cls` / `clear` | 清空屏幕并打印标识横幅（历史继续写入存档） |
+| 滚轮 / `PageUp` / `PageDown` | 滚动回看 |
+
+## 多任务（标签页）
+
+每个任务是一个独立的标签页，有**独立的 PowerShell 会话、屏幕内容、输入历史、清屏横幅终端编号和存档文件**。
+
+| 命令 | 作用 |
+|---|---|
+| `task1` / `task2` / `task3` … | 切换到对应任务；不存在时自动新建 |
+| `task-list`（或 `tasks`） | 列出任务：任务号、终端编号、状态、创建时间、目录（`*` 为当前任务） |
+| `task-close [N]` | 关闭指定任务（默认当前任务），至少保留一个 |
+
+切换到旧任务时，之前的输出、cwd、运行中的命令状态全部保留；后端崩溃自动重启后各任务重新连接。
+
+## 清屏横幅与历史存档
+
+清屏（`clr` / `cls` / `clear` / `Clear-Host` / `Ctrl+L`）后，输出区顶部会打印一行终端标识：
+
+```
+TerCmd 0.1.0  T-A1B2  2026-12-07 18:02:31
+```
+
+- `0.1.0`：程序版本
+- `T-A1B2`：本次运行的终端编号（每次启动随机生成）
+- 时间戳：本次清屏时间
+
+**历史不会因为清屏而丢失**：每次运行都会把完整终端记录（命令、输出、表格、清屏标记）实时写入存档文件。
+
+| 命令 | 作用 |
+|---|---|
+| `archive` / `arch` | 列出最近 20 个存档（文件名 / 大小 / 修改时间），并显示当前终端存档路径 |
+| `archive <文件名片段>` | 查看匹配的存档内容（最多显示前 300 行） |
+
+存档位置：**软件目录**（与 `TerCmd.Shell.exe` 同级）的 `archive\` 下，例如
+`src\TerCmd.Shell\bin\Debug\net10.0-windows\archive\T1-5039_20260717_173640.log`。
+不写入 `%APPDATA%`。每个任务独立一个文件，文件名前缀就是该任务的终端编号。
+
+托盘：显示 / 隐藏 / 重启后端 / 退出。输入 `exit` 或 `quit` 退出（关闭窗口不会退出程序）。
+
+## 命令语言
+
+完全兼容 PowerShell 语法，新增：
+
+```powershell
+# 输入 help 查看常用命令、别名及其解析结果
+help
+help ls        # 单个命令：别名 → 真实命令、参数、说明
+help ai        # ai 的完整用法与 -As 类型说明
+help find      # Lertaro 语法搜索用法
+
+# Lertaro 语法搜索文件（模糊跳跃/!排除/'精确/^前缀/$后缀/|或/盘符/路径/二次过滤）
+find ltr                 # 模糊匹配
+find ^IMG !.png$ 2024    # 前缀、排除、包含
+find report :@doc,M-     # 文档类、按修改时间倒序
+lertaro 财务报表         # 把查询交给 Lertaro 快速搜索窗口
+
+# 打开搜索结果（结果带 序号 列）
+find README                  # 只列结果
+find README -Open            # 用默认程序打开第 1 个
+find README -Open -Index 3   # 打开第 3 个
+find README -Reveal          # 在资源管理器中定位
+find README | Select-Object -First 1 | open    # 管道方式（open = Invoke-Item）
+find README | Select-Object -First 1 | reveal  # 管道方式定位
+find README | Get-Item       # 转成真实 FileInfo 继续管道
+
+# ai <prompt> [-As 类型]
+ai "用一个词形容这个项目并给出信心分数" -As @{ Word='string'; Confidence='int' }
+
+# 管道输入作为上下文，每个对象调用一次
+Get-Content app.log | ai "找出异常行" -As @{ Line='string'; Reason='string' }
+
+# 类型化结果继续参与管道
+Get-ChildItem *.md | ai "概括内容" -As @{ File='string'; Summary='string' } |
+    Where-Object { $_.Summary.Length -gt 20 } |
+    Sort-Object File
+
+# -As 其他形态ai "..." -As 'json'        # 任意 JSON -> PSCustomObject
+ai "..." -As 'string[]'    # 字符串数组
+ai "..." -As [int]         # CLR 类型
+ai "..." -Schema .\schema.json
+```
+
+要点：
+
+- `-As @{...}` 会生成 JSON Schema，优先走结构化输出（`json_schema` strict），失败自动降级并在校验不过时回喂重试
+- 结果自带属性类型，可直接 `.Name`、`Where-Object`、`Sort-Object`
+- 默认 `provider=mock`（离线、确定性的 schema 示例数据），配好真实 provider 后即为真实模型：
+
+```jsonc
+// %APPDATA%\TerCmd\config.json
+"ai": {
+  "provider": "openai-compatible",
+  "baseUrl": "https://api.deepseek.com/v1",
+  "model": "deepseek-chat",
+  "apiKeyEnv": "TERCMD_AI_API_KEY"
+}
+```
+
+```powershell
+$env:TERCMD_AI_API_KEY = "sk-..."   # 重启 TerCmd 后生效
+```
+
+## 架构
+
+```
+TerCmd.Shell.exe (WPF 前端)  ──NamedPipe/JSON-RPC──►  TerCmd.Host.exe (后端)
+  覆盖层 / 字符网格终端 / 行编辑器                      PowerShell 7.6 Runspace + 自定义 PSHost
+  全局热键 / 托盘 / 配置                               ObjectRenderer / AiService / Invoke-Ai
+```
+
+细节见 [docs/DESIGN.md](docs/DESIGN.md)。
+
+## 验证截图
+
+| 命令 + 表格 | AI 强类型对象 |
+|---|---|
+| ![command](docs/screenshot-command.png) | ![ai](docs/screenshot-ai-typed.png) |
+
+| `help` 常用命令与别名解析 |
+|---|
+| ![help](docs/screenshot-help.png) |
+
+## 后续路线
+
+- M4：`bg/fg/jobs`、`watch`、并行批处理、命令风险门（AI 建议命令必须先确认）
+- M5：Tab 补全、语法高亮、ConPTY 透传（vim/ssh）、开机自启、设置界面
+- 目前已知限制见 [docs/DESIGN.md](docs/DESIGN.md) 第 8 节

@@ -1,0 +1,14 @@
+# build outputs
+bin/
+obj/
+.vs/
+*.user
+*.suo
+
+# local logs / temp
+*.log
+docs/*.tmp.png
+
+# OS
+Thumbs.db
+.DS_Store
