@@ -58,7 +58,10 @@ TerCmd 是一个**常驻后台、`~` 双击召之即来的 AI 增强命令台**�
 ### 3.1 覆盖层窗口
 - `WindowStyle=None` + `AllowsTransparency=True` + `Topmost` + `ShowInTaskbar=False`，铺满主屏（PerMonitorV2 DPI）
 - `ESC` 切回后台驻留态，并把焦点还给之前的窗口
-- 可选失焦自动隐藏（`shell.hideOnFocusLost`）
+- 失焦自动隐藏（`shell.hideOnFocusLost`，**默认 `true`**）：Alt+Tab、点击其它窗口或打开外部程序导致覆盖层失去焦点时自动退回后台，避免全屏置顶窗口挡住切换后的程序；`~~` / 备用热键（Ctrl+Alt+Space）立即唤回；设 `false` 可保持常显。隐藏前有 ~120ms 稳定检查，并**忽略输入法窗口（TextInputHost/ChsIME/ctfmon/TabTip）、系统浮层（Win+Space 输入法切换、开始菜单、Alt+Tab 切换器、任务栏）与本进程窗口**，避免用中文输入法时覆盖层被误隐藏
+- **中文输入法（IME）**：输入栏使用真正的 WPF `TextBox` 子控件承载文本（透明背景、无边框、终端字体/主题色），中文/日文/韩文输入法的组合文本、候选窗跟随光标、选择/粘贴/撤销都由 WPF/TSF 原生处理；`TerminalControl` 改为 `Grid`（绘制输出区 + 承载输入 `TextBox`）。按键只在 `PreviewKeyDown` 拦截 回车/Esc/Tab/↑↓/PageUp/PageDown/Ctrl+C/V/L/Shift+Insert（拼音组合期间的按键为 `Key.ImeProcessed`，不触发这些终端快捷键），其余编辑按键交给 TextBox；失焦隐藏另有 ~120ms 守卫并忽略输入法/系统浮层窗口（见上）
+- **交互式终端程序（`term`）**：TerCmd 缓冲区是行式渲染，不含全屏 TUI；`term <命令> [参数...]`（TerCmd.Session）用 `wt -d <cwd> <exe> <args...>` 在新的 Windows Terminal 窗口运行 vim/nvim/less/python/ssh 等程序（缺失 `wt` 时回退 `Start-Process` 新窗口），路径带空格自动加引号；缺失程序时给出 `winget` 安装提示
+- 打开路径：`Open-TerCmdPath`（cmdlet）——文件用 `ShellExecute` 默认程序打开；**目录进入终端当前目录（`Set-Location`）**；`-Reveal` 在 STA 线程上用 `SHOpenFolderAndSelectItems` 在资源管理器中选中，Shell 不可用时回退为进入所在目录。`open` / `reveal` 会话函数与 `find -Open/-Reveal` 复用该实现，不再直接启动 `explorer.exe`（在某些宿主环境下会报 0xc0000142 / 拒绝访问）
 - 亚克力：`SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)`；进入后台时切换为 `ACCENT_DISABLED`（否则 DWM 模糊会透过透明窗口残留），失败自动降级为纯半透明
 - 可选 `WDA_EXCLUDEFROMCAPTURE`（防截屏，**默认关闭**，否则截图/录屏看不到窗口）
 - `WS_EX_TOOLWINDOW`（不进 Alt-Tab）+ 托盘图标（显示 / 隐藏 / 重启后端 / 退出）
@@ -80,6 +83,8 @@ TerCmd 是一个**常驻后台、`~` 双击召之即来的 AI 增强命令台**�
 - **清屏横幅**：`clr` / `cls` / `clear` / `Clear-Host` 都映射到自研 `Clear-TerCmd`（发 `ClearOp`），`Ctrl+L` 走本地同一条路径。清空输出后立即打印一行
   `TerCmd <版本> <终端编号> <时间戳>`，终端编号在每次启动时随机生成（如 `T-A1B2`），便于区分多个终端/多次清屏
 - 交互：滚轮/PageUp/PageDown 滚动、鼠标选区、`Ctrl+Shift+C` 复制、`Ctrl+C` 取消/清输入、`Ctrl+L` 清屏
+- **选区渲染不改变文字位置**：背景与字形分两遍绘制——背景按「选区/反显/显式底色」逐格合并成矩形；字形只按「前景色 + 属性」成组，遇到宽字符单独绘制并钉在网格列上；选区只影响背景，不参与分组也不改前景色。单元格宽度取字体的精确 advance（不再四舍五入），`FormattedText` 不设 `MaxTextWidth` 防止末字换行被裁。这样选中/取消选中时同一行文字不会左右轻微位移
+- **Tab 补全**：输入栏 `Tab` / `Shift+Tab` → 前端 `Completer` → IPC `session.complete` → Host 在空闲 runspace 上执行 `TabExpansion2 -inputScript -cursorColumn`，返回 `Completions / ReplacementStart / ReplacementLength`（`CommandCompletion.ReplacementIndex/Length`）；Shell 层再合并 `task-list/tasks/task-close/archive/arch/exit/quit/task<N>` 等前端命令。首次 Tab 插入首个候选，后续 Tab（或 Shift+Tab）在同一候选集合内循环；任何编辑/移动光标/提交/切换历史都会重置循环；命令运行中不请求补全。`Program.cs` 额外提供 `complete "<input>" [cursor]` 便于无界面验证
 
 ### 3.4 历史存档
 - 每个任务/终端实例对应一个存档文件，实时写入完整记录（含命令回显、文本输出、表格的纯文本化、通知、清屏标记）
@@ -105,11 +110,22 @@ TerCmd 是一个**常驻后台、`~` 双击召之即来的 AI 增强命令台**�
 - `PwshSession` = 一个长期 Runspace（变量、cwd、模块、`$LASTEXITCODE` 持久）
 - 单命令串行执行，`Ctrl+C` → `PowerShell.Stop()`；忙时拒绝新命令并提示
 - 初始化：`$PSStyle.OutputRendering = 'Ansi'`、`TERM=xterm-256color`、cwd=`$HOME`；可选加载 `$PROFILE`
+- **会话初始化（环境）**：UTF-8 统一设置（`[Console]::OutputEncoding/InputEncoding`、`$OutputEncoding`、`$PSDefaultParameterValues['Out-File:Encoding']=utf8`、`PYTHONIOENCODING=utf-8`）；软件目录 `tools\` 前置到 PATH（`TERCMD_ROOT`/`TERCMD_TOOLS`/`TERCMD_MODULES` 由 Host 进程环境提供，Shell 启动 Host 时把 `TERCMD_ROOT` 设为 Shell 所在目录）；每次会话启动都从注册表 Machine/User PATH 刷新一次（新装的工具免重启）；自动导入 `Modules` 下所有内置模块（`TerCmd.Common/Batch/Session/Media/Photo/Doc/Data/Net/Search`，纯 PowerShell，随构建复制到输出 `Modules/`）
+- **内置模块（领域拆分）**：
+  - `TerCmd.Batch`：图片 `img-info/resize/convert/compress/watermark/strip/crop/rotate/join/removebg`、文件 `file-rename/organize/dedup/pack/unpack`（pack 支持密码/分卷，unpack 支持 7z/zip/分卷）
+  - `TerCmd.Media`（FFmpeg）：`media-info/convert/compress/audio/clip/gif/frame`；`media-convert` 对 webm 自动切换 VP9/Opus
+  - `TerCmd.Photo`（ExifTool）：`photo-info/rename/organize`、`exif-set`（写标签输出副本）
+  - `TerCmd.Doc`（Pandoc/pdfcpu/qpdf/Poppler）：`doc-convert`、`pdf-info/merge/split/encrypt/compress/to-image/to-text`（pdfcpu 优先、qpdf 兜底）
+  - `TerCmd.Data`（jq/Miller）：`json-query/data-filter/data-stats`；`TerCmd.Net`（aria2c/yt-dlp）：`net-download/media-download`；`TerCmd.Search`（rg/fd）：`text-search/file-search`
+  - `TerCmd.Common`：共享 `__tc-*` 助手（工具定位+安装提示、文件项解析、输出目录/唯一路径、大小/时长格式化）
+  - `TerCmd.Text`（纯 PowerShell，无外部依赖）：`read`（终端内阅读 txt/md：自动识别 UTF-8/UTF-16，Markdown 轻量着色渲染标题/加粗/行内代码/链接/列表/引用/代码块，`-First/-Tail/-MaxLines/-All/-Raw`，默认 600 行截断提示）与 `edit`（新建/写入/打开 txt/md，UTF-8 无 BOM；`-Content`/`-Template`/`-NoOpen`/`-Force`，支持管道；不覆盖已有文件除非 `-Force`；打开编辑器经 `Open-TerCmdPath`）
+  - 外部工具约定：先查 PATH（含 `tools\`），缺失时抛出带 `winget` 安装提示的错误；`tools` 探测表见 `TerCmd.Session`
 - 模块路径：自动追加系统 PowerShell 7 模块目录与用户模块目录，兼容本机已安装模块
+- **批处理命令约定**：会改文件的命令（`img-resize/img-convert/img-compress/img-watermark/img-strip`、`file-rename/file-organize/file-dedup/file-pack`）**默认只输出预览表格**（`状态=预览`），加 `-Apply` 才真正执行，`-WhatIf` 亦为预览；输出写入新目录并用唯一文件名避免覆盖原文件；`-Path`/管道均支持 `find` 结果（按 `PSPath` 解析）；外部工具（magick/oxipng/exiftool/7z）缺失时给出安装提示并指向 `tools\` + `reload-path`
 - **会话内 `help` 被重写**为 `Get-TerCmdHelp`（通过初始化脚本移除原 `help` 别名后 `Set-Alias`）：无参输出常用命令 + 别名解析表 + 管道示例；`help <命令>` 用 `SessionState.InvokeCommand.GetCommand` 做真实解析，输出别名定义、解析目标、类型、参数表；`help ai` 额外输出 `-As` 用法。表格直接输出 `PSObject`，复用前端表格渲染
 - 清屏：`Clear-TerCmd` cmdlet 发 `ClearOp`；初始化脚本把 `clear/cls/clr` 与 `Clear-Host` 都重绑到它（自定义 host 没有真实控制台缓冲区，必须走自己的渲染通道）
 - **Lertaro 语法兼容搜索**：`Find-TerCmdItem`（别名 `find` / `lfind`）实现 Lertaro 搜索语法子集——默认模糊跳跃匹配（`ltro` 命中 `Lertaro.exe`）、`!term` 排除、`'term` 精确、`^` 前缀、`$` 后缀、`^...$` 完全匹配、`|` OR（空格 AND 优先）、引号/`\ ` 短语、盘符（`d:`）与路径（含 `\`/`/`）限定，以及二次过滤 `:@doc|img|video|audio|zip|app`、`:.ext`、`:[SCMA]-` 排序、`:F`/`:-F` 类型过滤、`:?wildcard`、`::path`；结果按匹配质量/指定键排序并输出为表格。另提供 `Open-Lertaro`（别名 `lertaro`）通过 `lertaro://search/<query>` 把查询交给 Lertaro 本体
-- 搜索结果可直接操作：结果对象带 `序号` 与隐藏的 `PSPath` 属性（渲染时隐藏、管道绑定可见），`-Open [-Index n]` 用 ShellExecute 打开、`-Reveal [-Index n]` 用 `explorer.exe /select` 定位；`find ... | open`（`open`=`Invoke-Item` 别名）与 `find ... | reveal` 走属性绑定，`find ... | Get-Item` 可转成真实 `FileInfo`
+- 搜索结果可直接操作：结果对象带 `序号` 与隐藏的 `PSPath` 属性（渲染时隐藏、管道绑定可见），`-Open [-Index n]` 打开（目录→进入目录，文件→默认程序）、`-Reveal [-Index n]` 在资源管理器中定位；`find ... | open` 与 `find ... | reveal` 走属性绑定，`find ... | Get-Item` 可转成真实 `FileInfo`
 
 ### 4.2 自定义 PSHost
 - 实现 `PSHost` / `PSHostUserInterface` / `PSHostRawUserInterface`

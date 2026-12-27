@@ -42,6 +42,10 @@ $hostExe = "src\TerCmd.Shell\bin\Debug\net10.0-windows\host\TerCmd.Host.exe"
 
 应用是**常驻后台**的：启动后进程不会退出，句柄与终端会话一直保留。
 
+> **安装版位置**：`%LOCALAPPDATA%\Programs\TerCmd\`（桌面快捷方式「TerCmd 唤出」指向它；`install-shortcut.ps1` 会优先使用安装版）。`run.ps1` 用于开发构建并从源码目录启动。归档目录位于软件目录下的 `archive\`。
+>
+> ⚠ 请从桌面快捷方式、开始菜单或正常的资源管理器/终端启动 TerCmd。若由**沙箱/受限环境**启动（进程为低完整性级别 Low IL），系统会阻止它调起 Word、PDF 阅读器等程序（报"权限等级不一致/拒绝访问"）；TerCmd 检测到 Low IL 时会在启动时以及 `open` 失败时明确提示。
+
 唤出方式（任选其一）：
 
 | 方式 | 说明 |
@@ -60,6 +64,8 @@ $hostExe = "src\TerCmd.Shell\bin\Debug\net10.0-windows\host\TerCmd.Host.exe"
 | 双击 `~` / `Ctrl+Alt+Space` | 立刻唤出覆盖层 |
 | `ESC` | 隐藏到后台（会话完全保留） |
 | `Enter` | 执行命令 |
+| 中文输入法（微软拼音等） | 直接输入；候选窗跟随输入栏光标；拼音组合期间的 Esc/回车/空格/字母只由输入法处理，不会触发隐藏/提交/补全；切换输入法或候选窗弹出不会让覆盖层消失 |
+| `Tab` / `Shift+Tab` | 自动补全（命令、参数、路径、变量、模块函数；多候选时循环，反向循环用 Shift+Tab；也补全 `task-list`/`archive`/`exit` 等前端命令） |
 | `↑` / `↓` | 历史命令 |
 | `Ctrl+C` | 取消正在执行的命令 / 清空输入 / 复制选区 |
 | `Ctrl+Shift+C` | 复制选中文本 |
@@ -126,9 +132,13 @@ find README                  # 只列结果
 find README -Open            # 用默认程序打开第 1 个
 find README -Open -Index 3   # 打开第 3 个
 find README -Reveal          # 在资源管理器中定位
-find README | Select-Object -First 1 | open    # 管道方式（open = Invoke-Item）
-find README | Select-Object -First 1 | reveal  # 管道方式定位
+find README | Select-Object -First 1 | open    # 管道方式（文件→默认程序；目录→进入目录）
+find README | Select-Object -First 1 | reveal  # 管道方式定位（Shell API；不可用时进入所在目录）
 find README | Get-Item       # 转成真实 FileInfo 继续管道
+
+# 目录与文件：open <目录> 直接进入该目录（等同 cd，不依赖资源管理器）；open <文件> 用默认程序打开。
+# 失焦自动隐藏：覆盖层失去焦点（Alt+Tab、点击其它窗口、打开外部程序）时自动退回后台，
+#   按 ~~ 或备用热键（默认 Ctrl+Alt+Space）立即唤回；配置 shell.hideOnFocusLost 默认 true，可设 false 常显。
 
 # ai <prompt> [-As 类型]
 ai "用一个词形容这个项目并给出信心分数" -As @{ Word='string'; Confidence='int' }
@@ -141,7 +151,8 @@ Get-ChildItem *.md | ai "概括内容" -As @{ File='string'; Summary='string' } 
     Where-Object { $_.Summary.Length -gt 20 } |
     Sort-Object File
 
-# -As 其他形态ai "..." -As 'json'        # 任意 JSON -> PSCustomObject
+# -As 其他形态
+ai "..." -As 'json'        # 任意 JSON -> PSCustomObject
 ai "..." -As 'string[]'    # 字符串数组
 ai "..." -As [int]         # CLR 类型
 ai "..." -Schema .\schema.json
@@ -166,6 +177,105 @@ ai "..." -Schema .\schema.json
 ```powershell
 $env:TERCMD_AI_API_KEY = "sk-..."   # 重启 TerCmd 后生效
 ```
+
+## 批处理与工具（内置模块）
+
+内置模块随 TerCmd 自动加载（源码在 `src/TerCmd.Host/Modules/`，纯 PowerShell，改完重新构建即可，无需改 C#）：`TerCmd.Batch`（批处理命令）和 `TerCmd.Session`（`tools` / `reload-path`）。
+
+```powershell
+# 图片（需要 magick；oxipng / exiftool 可选）
+find *.png | img-resize -MaxWidth 1600          # 默认：只输出预览表格，不改文件
+find *.png | img-resize -MaxWidth 1600 -Apply   # 确认后执行，输出到 _resized，不覆盖原文件
+find *.jpg | img-convert webp -Apply            # 转换到 _converted
+find *.png | img-compress -Apply                # 压缩到 _compressed
+find *.jpg | img-watermark "TerCmd" -Apply      # 加文字水印
+find *.jpg | img-strip -Apply                   # 清除 EXIF/GPS 元数据
+img-info *.png                                  # 查看尺寸/格式/大小
+
+# 文件（纯 PowerShell，无需外部工具）
+ren old.txt new.txt                             # 单个重命名（Rename-Item，目录同理；批量用 file-rename）
+find *.log | file-rename -Prefix 2026-          # 预览
+find *.log | file-rename -Prefix 2026- -Apply   # 执行
+Get-ChildItem -File | file-organize -By category -Apply   # 按分类归档（-By ext|year-month|date，-Copy 复制）
+file-dedup -Recurse                             # 只列出重复项
+file-dedup -Recurse -Quarantine -Apply          # 隔离到 _duplicates
+file-pack . -Apply                              # 打包为 zip（-ByFolder / -Format 7z）
+```
+
+**行为约定**：会修改文件的命令**默认只输出预览表格（状态=预览）**，不会改动任何文件；确认后加 `-Apply` 才执行；`-WhatIf` 同样为预览。输出默认写入新目录（`_resized` / `_converted` / `_compressed` / `_watermarked` / `_stripped` / `_duplicates` / `_archives`），目标已存在时自动改名，**不覆盖原文件**；单个文件失败不影响整批。
+
+**外部工具与 `tools\` 目录**：把便携版 `magick.exe`、`ffmpeg.exe`、`7z.exe` 等放进**软件目录**的 `tools\` 文件夹（与 `TerCmd.Shell.exe` 同级，首次启动自动创建），该目录会被放到会话 PATH 最前面：
+
+```powershell
+tools              # 探测工具：名称/状态/路径/安装提示，并显示 tools 目录
+tools -Detailed    # 额外显示版本
+reload-path        # 放入新工具后刷新 PATH 并重新加载内置模块
+```
+
+会话初始化还会统一设置 **UTF-8**（`[Console]::OutputEncoding`、`$OutputEncoding`、`Out-File` 默认编码、`PYTHONIOENCODING`），避免中文输出乱码。`help img-resize` 等可查看每个命令的参数与行为说明。
+
+### 音视频 / 照片 / 文档 PDF / 数据 / 下载 / 快速检索
+
+内置模块扩展（源码 `src/TerCmd.Host/Modules/TerCmd.{Common,Media,Photo,Doc,Data,Net,Search}`，同样遵循「默认预览，`-Apply` 执行」；`help <命令>` 可看参数与示例）：
+
+| 类别 | 命令 | 说明 |
+|---|---|---|
+| 图片 | `img-crop` / `img-rotate` / `img-join` / `img-removebg` | 裁剪、旋转、拼接、按背景色去背景（ImageMagick）；`img-compress` 会优先用 oxipng / jpegoptim / cwebp |
+| 音视频 | `media-info` / `media-convert` / `media-compress` / `media-audio` / `media-clip` / `media-gif` / `media-frame` | 信息、转码、压体积、抽音频、裁剪、转 GIF、截帧（FFmpeg / ffprobe） |
+| 照片 | `photo-info` / `photo-rename` / `photo-organize` / `exif-set` | 读 EXIF、按拍摄时间重命名/归档、写标签（输出副本到 `_exif`；ExifTool）；清 EXIF 用 `img-strip` |
+| 文档 | `doc-convert` | Markdown / Word / HTML / EPUB / RTF / ODT / TXT / PDF 互转（Pandoc；PDF 输出需 LaTeX 引擎） |
+| PDF | `pdf-info` / `pdf-merge` / `pdf-split` / `pdf-encrypt` / `pdf-compress` / `pdf-to-image` / `pdf-to-text` | 信息、合并、拆分、AES-256 加密、压缩（pdfcpu 优先、qpdf 兜底）；转图片/文本需 Poppler |
+| 归档 | `file-unpack`（`-Password`、分卷 `.001`）；`file-pack` 支持 `-Password` / `-VolumeSize` | 7-Zip |
+| 数据 | `json-query` / `data-filter` / `data-stats` | jq 过滤/转换 JSON；Miller 过滤/统计 CSV/TSV/JSON（支持管道输入） |
+| 下载 | `net-download` / `media-download` | aria2c 批量下载；yt-dlp 下载视频/音频（`-Audio` / `-Quality 720|1080|480`） |
+| 检索 | `text-search` / `file-search` | ripgrep 搜文本（文件/行/内容）、fd 查文件（带序号与 `PSPath`，可 `\| open` / `\| reveal`）；匹配默认按字面量，需要正则加 `-Regex`；也可 `help fd` / `help rg` 看外部工具本身用法 |
+
+```powershell
+find *.mp4 | media-compress -Crf 30 -Apply
+find *.jpg | photo-organize -By year-month -Copy -Apply
+find *.md | doc-convert docx -Apply
+find *.pdf | pdf-merge -OutFile all.pdf -Apply
+json-query '.dependencies' package.json
+text-search TODO -Include *.cs
+file-search .sln | open            # 按字面量找名字含 .sln 的文件；用正则：file-search '\.sln$' -Regex | open
+file-pack photos -Format 7z -Password 123456 -VolumeSize 100m -Apply
+find *.zip | file-unpack -Apply
+net-download https://example.com/a.zip -Apply
+```
+
+外部工具用 `tools` 查看（`-Detailed` 显示版本），缺失项会给出 `winget` 安装提示；`reload-path` 会从注册表刷新 PATH（同时保留 `tools\` 目录优先），所以新装的工具不用重启 TerCmd。
+
+会话初始化还会统一设置 **UTF-8**（`[Console]::OutputEncoding`、`$OutputEncoding`、`Out-File` 默认编码、`PYTHONIOENCODING`），避免中文输出乱码。`help img-resize` 等可查看每个命令的参数与行为说明。
+
+### 文本与 Markdown（`read` / `edit`，无需外部工具）
+
+```powershell
+read README.md                 # 终端里读 md：标题/加粗/行内代码/列表/引用/代码块着色
+read notes.txt                 # txt 原样显示（UTF-8 / UTF-16 自动识别）
+read app.log -Tail 40          # 看末尾 40 行（-First 50 看开头；默认最多 600 行，-All 全部；-Raw 不渲染）
+edit notes.md -Template        # 新建 md（写入标题模板）并用默认编辑器打开
+edit todo.txt -Content "买牛奶" -NoOpen     # 只创建/写入，不离开终端（已存在需 -Force 覆盖）
+"第一行","第二行" | edit list.txt -NoOpen   # 从管道写入
+edit README.md                 # 已存在：直接用默认编辑器打开（-NoOpen 只创建/写入）
+```
+
+也完全兼容 PowerShell 原生写法：`cat` / `Get-Content` 读取、`Set-Content`、`>` 重定向、`notepad file.txt`、`code file.md` 等。`edit` 默认不会覆盖已有文件（覆盖需 `-Force`）。
+
+### 用 vim 等交互式程序（`term`）
+
+TerCmd 的终端缓冲区是**行式渲染**（ANSI 颜色 / 表格 / 宽字符），不是 VT100 全屏模拟器，因此 vim/nvim/less/htop/ssh 这类需要真实控制台的程序不能在嵌入的输入行里运行。`term` 会把它们交给**新的系统终端窗口**（Windows Terminal）运行：
+
+```powershell
+term vim README.md      # 需已安装：winget install vim.vim
+term nvim .             # winget install Neovim.Neovim
+term less notes.txt
+term python             # 交互式 Python
+term pwsh               # 新开一个 PowerShell 窗口
+```
+
+- 工作目录沿用当前目录；新窗口获得焦点后 TerCmd 自动隐藏到后台，关闭窗口后按 `~~` / `Ctrl+Alt+Space` 返回
+- 简单编辑继续用 `edit <file>`（默认图形编辑器）、`code <file>`、`notepad <file>` 或 `read <file>` 阅读
+- 工具缺失时 `term` 会给出安装提示（vim → `winget install vim.vim`，nvim → `winget install Neovim.Neovim`）
 
 ## 架构
 

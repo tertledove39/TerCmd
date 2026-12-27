@@ -55,6 +55,8 @@ public sealed class HostClient : IAsyncDisposable
             RedirectStandardError = true,
             WorkingDirectory = Path.GetDirectoryName(hostPath)!,
         };
+        // The shell directory is the "software directory" (tools/, archive/ live there).
+        startInfo.Environment["TERCMD_ROOT"] = AppContext.BaseDirectory;
 
         _process = Process.Start(startInfo) ?? throw new InvalidOperationException("无法启动 TerCmd.Host。");
         _process.OutputDataReceived += (_, args) =>
@@ -201,6 +203,27 @@ public sealed class HostClient : IAsyncDisposable
             new ExecuteParams(sessionId, script),
             timeoutMs: 10 * 60 * 1000).ConfigureAwait(false);
         return connection.Result<ExecuteResult>(response);
+    }
+
+    public async Task<CompleteResult> CompleteAsync(string sessionId, string input, int cursorPosition)
+    {
+        if (_connection is null)
+        {
+            return new CompleteResult([], cursorPosition, 0);
+        }
+
+        try
+        {
+            var response = await _connection.RequestAsync(
+                RpcMethods.SessionComplete,
+                new CompleteParams(sessionId, input, cursorPosition),
+                timeoutMs: 5000).ConfigureAwait(false);
+            return _connection.Result<CompleteResult>(response);
+        }
+        catch
+        {
+            return new CompleteResult([], cursorPosition, 0);
+        }
     }
 
     public void Cancel(string sessionId)

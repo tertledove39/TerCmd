@@ -1,0 +1,25 @@
+@{
+    RootModule        = 'TerCmd.Batch.psm1'
+    ModuleVersion     = '0.1.0'
+    GUID              = '6b9f7e5b-3b41-4e78-9c6b-7b4d2a1f8e10'
+    Author            = 'TerCmd'
+    Description       = 'TerCmd 内置图片与文件批处理工具模块'
+    PowerShellVersion = '7.0'
+    FunctionsToExport = @(
+        'img-info'
+        'img-resize'
+        'img-convert'
+        'img-compress'
+        'img-watermark'
+        'img-strip'
+        'img-crop'
+        'img-rotate'
+        'img-join'
+        'img-removebg'
+        'file-rename'
+        'file-organize'
+        'file-dedup'
+        'file-pack'
+        'file-unpack'
+    )
+}

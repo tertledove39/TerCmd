@@ -52,7 +52,7 @@ public partial class OverlayWindow : Window
 
     public bool IsOverlayVisible => IsVisible;
 
-    public TerminalControl CreateTerminal() => new(_config.Shell.FontFamily, _config.Shell.FontSize);
+    public TerminalControl CreateTerminal() => new(_config.Shell.FontFamily, _config.Shell.FontSize, opacity: _config.Shell.Opacity);
 
     /// <summary>Swaps the visible terminal (task tab).</summary>
     public void AttachTerminal(TerminalControl terminal)
@@ -262,12 +262,72 @@ public partial class OverlayWindow : Window
         Height = SystemParameters.PrimaryScreenHeight;
     }
 
-    private void OnDeactivated(object? sender, EventArgs e)
+    private async void OnDeactivated(object? sender, EventArgs e)
     {
-        if (_config.Shell.HideOnFocusLost && IsVisible && !_inBackground)
+        if (!_config.Shell.HideOnFocusLost || !IsVisible || _inBackground)
         {
-            HideOverlay();
+            return;
         }
+
+        // Give focus a moment to settle, and do not hide while the foreground window belongs to the
+        // IME (candidate/composition window), a system flyout (Win+Space input switcher, Start,
+        // Alt+Tab overlay), or our own process — otherwise typing Chinese would hide the overlay as
+        // soon as the IME opens. A real app switch is detected and hides the overlay after ~120ms.
+        for (var attempt = 0; attempt < 16; attempt++)
+        {
+            await Task.Delay(120);
+            if (_inBackground || !IsVisible || IsActive)
+            {
+                return;
+            }
+
+            var foreground = NativeMethods.GetForegroundWindow();
+            if (foreground == IntPtr.Zero || IsImeOrSystemWindow(foreground))
+            {
+                continue;
+            }
+
+            HideOverlay();
+            return;
+        }
+    }
+
+    private bool IsImeOrSystemWindow(IntPtr foreground)
+    {
+        var own = new WindowInteropHelper(this).Handle;
+        if (foreground == own)
+        {
+            return true;
+        }
+
+        NativeMethods.GetWindowThreadProcessId(foreground, out var processId);
+        if (processId == (uint)Environment.ProcessId)
+        {
+            return true;
+        }
+
+        var processName = string.Empty;
+        try
+        {
+            processName = System.Diagnostics.Process.GetProcessById((int)processId).ProcessName;
+        }
+        catch
+        {
+            // the process may have exited
+        }
+
+        if (processName is "TextInputHost" or "ChsIME" or "ctfmon" or "TabTip" or "ShellExperienceHost"
+            or "StartMenuExperienceHost" or "SearchHost" or "ShellHost" or "RuntimeBroker")
+        {
+            return true;
+        }
+
+        var builder = new StringBuilder(256);
+        var length = NativeMethods.GetClassName(foreground, builder, builder.Capacity);
+        var className = length > 0 ? builder.ToString(0, length) : string.Empty;
+        return className is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "Shell_InputSwitchTopLevelWindow"
+            or "Windows.UI.Core.CoreWindow" or "XamlExplorerHostIslandWindow" or "MultitaskingViewFrame"
+            or "ForegroundStaging" or "Progman" or "WorkerW";
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -293,12 +353,13 @@ public partial class OverlayWindow : Window
 
         if (_config.Shell.Acrylic && TrySetAcrylic(handle, enabled: true))
         {
-            Background = new SolidColorBrush(Color.FromArgb(0xC8, 0x0A, 0x0E, 0x14));
-            ShellLog.Write("acrylic backdrop enabled");
+            Background = Brushes.Transparent;
+            ShellLog.Write($"acrylic backdrop enabled (opacity={_config.Shell.Opacity:0.##})");
         }
         else
         {
-            ShellLog.Write("acrylic backdrop unavailable, using plain translucency");
+            Background = Brushes.Transparent;
+            ShellLog.Write($"acrylic backdrop unavailable, using plain translucency (opacity={_config.Shell.Opacity:0.##})");
         }
     }
 
@@ -326,7 +387,8 @@ public partial class OverlayWindow : Window
                     ? NativeMethods.ACCENT_ENABLE_ACRYLICBLURBEHIND
                     : NativeMethods.ACCENT_DISABLED,
                 AccentFlags = 0,
-                GradientColor = unchecked((int)0x99000000),
+                // Keep the accent tint minimal so shell.opacity controls the visible transparency.
+                GradientColor = unchecked((int)0x01000000),
                 AnimationId = 0,
             };
 

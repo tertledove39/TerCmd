@@ -10,6 +10,12 @@ public sealed record ExecuteResult(bool Success, double DurationMs, int ObjectCo
 
 public sealed record CancelParams(string SessionId);
 
+/// <summary>Tab-completion request: the current input line and caret (character) position.</summary>
+public sealed record CompleteParams(string SessionId, string Input, int CursorPosition);
+
+/// <summary>Tab-completion result: candidate texts and the token range they replace.</summary>
+public sealed record CompleteResult(string[] Completions, int ReplacementStart, int ReplacementLength);
+
 public sealed record ResizeParams(string SessionId, int Cols, int Rows);
 
 public sealed record SessionResetParams(string SessionId);

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
 using TerCmd.Contracts.Config;
+using TerCmd.Contracts.Protocol;
 using TerCmd.Contracts.Render;
 using TerCmd.Shell.Interop;
 using TerCmd.Shell.Ipc;
@@ -55,6 +56,7 @@ public partial class App : Application
     private volatile bool _shuttingDown;
     private int _backendRestarting;
     private bool _showOnStart;
+    private bool _historyDirty;
 
     private static string AppVersion => typeof(App).Assembly.GetName().Version?.ToString(3) ?? "0.1.0";
 
@@ -161,6 +163,7 @@ public partial class App : Application
         terminal.CommandSubmitted += command => OnCommandSubmitted(task.Id, command);
         terminal.CancelRequested += () => _host?.Cancel(task.SessionId);
         terminal.HideRequested += HideOverlay;
+        terminal.Completer = (input, caret) => CompleteAsync(task, input, caret);
         terminal.Resized += (cols, rows) =>
         {
             if (ReferenceEquals(_overlay?.Terminal, task.Terminal))
@@ -172,6 +175,54 @@ public partial class App : Application
         _tasks[id] = task;
         _taskOrder.Add(id);
         return task;
+    }
+
+    private async Task<CompleteResult> CompleteAsync(TaskView task, string input, int caret)
+    {
+        if (_host is null || string.IsNullOrEmpty(input))
+        {
+            return new CompleteResult([], caret, 0);
+        }
+
+        CompleteResult result;
+        try
+        {
+            result = await _host.CompleteAsync(task.SessionId, input, caret).ConfigureAwait(true);
+        }
+        catch
+        {
+            result = new CompleteResult([], caret, 0);
+        }
+
+        // Merge TerCmd frontend commands (handled by the UI, not by PowerShell) when completing the first token.
+        var clampedCaret = Math.Clamp(caret, 0, input.Length);
+        var beforeCaret = input[..clampedCaret];
+        if (beforeCaret.Any(char.IsWhiteSpace))
+        {
+            return result;
+        }
+
+        var candidates = new List<string> { "task-list", "tasks", "task-close", "archive", "arch", "exit", "quit" };
+        foreach (var taskId in _taskOrder)
+        {
+            candidates.Add("task" + taskId);
+        }
+
+        var extras = candidates
+            .Where(name => name.StartsWith(beforeCaret, StringComparison.OrdinalIgnoreCase) && !name.Equals(beforeCaret, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (extras.Count == 0)
+        {
+            return result;
+        }
+
+        var all = result.Completions.Concat(extras)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var tokenEnd = input.IndexOfAny([' ', '\t'], clampedCaret);
+        var length = tokenEnd < 0 ? input.Length : tokenEnd;
+        return new CompleteResult(all, 0, length);
     }
 
     private void SwitchTask(string id, bool showBanner = true, bool focus = true)
@@ -475,6 +526,7 @@ public partial class App : Application
         }
 
         task.Archive?.Command(trimmed);
+        _historyDirty = true;
         _aiBuffers.Remove(task.Id);
         _ = ExecuteAsync(task, trimmed);
     }
@@ -565,8 +617,6 @@ public partial class App : Application
                 _overlay?.SetRunning(false);
                 _overlay?.SetAiStatus(null);
             }
-
-            SaveHistory();
         }
     }
 
@@ -767,6 +817,11 @@ public partial class App : Application
 
     private void SaveHistory()
     {
+        if (!_historyDirty)
+        {
+            return;
+        }
+
         try
         {
             var lines = _tasks.Values
@@ -776,11 +831,13 @@ public partial class App : Application
                 .ToList();
             if (lines.Count == 0)
             {
+                _historyDirty = false;
                 return;
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(ConfigFile.HistoryPath)!);
             File.WriteAllLines(ConfigFile.HistoryPath, lines);
+            _historyDirty = false;
         }
         catch
         {

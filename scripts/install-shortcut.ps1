@@ -5,7 +5,9 @@ param(
 # Creates a desktop shortcut that launches (or summons) the resident TerCmd overlay.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$exe = Join-Path $root 'src\TerCmd.Shell\bin\Debug\net10.0-windows\TerCmd.Shell.exe'
+$installed = Join-Path $env:LOCALAPPDATA 'Programs\TerCmd\TerCmd.Shell.exe'
+$dev = Join-Path $root 'src\TerCmd.Shell\bin\Debug\net10.0-windows\TerCmd.Shell.exe'
+$exe = if (Test-Path $installed) { $installed } else { $dev }
 if (-not (Test-Path $exe)) {
     throw "未找到 $exe，请先运行 .\scripts\run.ps1 构建一次"
 }

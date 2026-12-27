@@ -69,6 +69,28 @@ public static class ObjectRenderer
         }
     }
 
+    public static bool ShouldIgnore(PSObject? obj)
+        => obj is null ||
+           ReferenceEquals(obj.BaseObject, System.Management.Automation.Internal.AutomationNull.Value) ||
+           IsFormatData(obj);
+
+    public static bool TryFormatPlainText(PSObject obj, out string text)
+    {
+        if (!IsPlainText(obj))
+        {
+            text = string.Empty;
+            return false;
+        }
+
+        text = obj.BaseObject switch
+        {
+            null => string.Empty,
+            string raw => raw,
+            _ => FormatValue(obj.BaseObject),
+        };
+        return true;
+    }
+
     private static bool IsFormatData(PSObject obj)
     {
         foreach (var typeName in obj.TypeNames)
@@ -130,8 +152,9 @@ public static class ObjectRenderer
             return;
         }
 
-        var properties = GetPropertyNames(group[0]);
-        if (properties.Count == 0)
+        var maxProperties = group.Count == 1 ? int.MaxValue : 10;
+        var firstProperties = GetNonNullProperties(group[0], maxProperties);
+        if (firstProperties.Count == 0)
         {
             var text = new StringBuilder();
             foreach (var item in group.Take(maxRows))
@@ -145,19 +168,28 @@ public static class ObjectRenderer
 
         if (group.Count == 1)
         {
-            var rows = new List<IReadOnlyList<string>>();
-            foreach (var name in properties)
+            var rows = new List<IReadOnlyList<string>>(firstProperties.Count);
+            foreach (var (name, value) in firstProperties)
             {
-                rows.Add([name, FormatValue(ReadProperty(group[0], name))]);
+                rows.Add([name, FormatValue(value)]);
             }
 
             emit(new TableOp(["属性", "值"], rows, typeName));
             return;
         }
 
-        var columns = properties.Take(10).ToList();
+        var columns = firstProperties.Select(p => p.Name).ToList();
         var tableRows = new List<IReadOnlyList<string>>(Math.Min(group.Count, maxRows));
-        foreach (var item in group.Take(maxRows))
+
+        var firstRow = new string[columns.Count];
+        for (var i = 0; i < columns.Count; i++)
+        {
+            firstRow[i] = FormatValue(firstProperties[i].Value);
+        }
+
+        tableRows.Add(firstRow);
+
+        foreach (var item in group.Skip(1).Take(Math.Max(0, maxRows - 1)))
         {
             var row = new string[columns.Count];
             for (var i = 0; i < columns.Count; i++)
@@ -213,21 +245,28 @@ public static class ObjectRenderer
         emit(new TableOp(["名称", "值"], rows));
     }
 
-    private static List<string> GetPropertyNames(PSObject obj)
+    private static List<(string Name, object? Value)> GetNonNullProperties(PSObject obj, int maxCount)
     {
-        var names = new List<string>();
+        var result = new List<(string Name, object? Value)>();
         foreach (var property in obj.Properties)
         {
+            if (result.Count >= maxCount)
+            {
+                break;
+            }
+
             if (!property.IsGettable || HiddenProperties.Contains(property.Name))
             {
                 continue;
             }
 
+            object? value;
             try
             {
                 // Some properties (e.g. AliasInfo.HelpUri) run script blocks and throw when the
                 // object is rendered outside a runspace; treat them as absent.
-                if (property.Value is null)
+                value = property.Value;
+                if (value is null)
                 {
                     continue;
                 }
@@ -237,10 +276,10 @@ public static class ObjectRenderer
                 continue;
             }
 
-            names.Add(property.Name);
+            result.Add((property.Name, value));
         }
 
-        return names;
+        return result;
     }
 
     private static object? ReadProperty(PSObject obj, string name)

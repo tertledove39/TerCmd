@@ -11,6 +11,7 @@ public static class RpcMethods
     public const string Hello = "host.hello";
     public const string SessionExecute = "session.execute";
     public const string SessionCancel = "session.cancel";
+    public const string SessionComplete = "session.complete";
     public const string UiResize = "ui.resize";
     public const string SessionReset = "session.reset";
 

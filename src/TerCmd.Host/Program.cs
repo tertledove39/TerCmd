@@ -26,6 +26,11 @@ internal static partial class Program
             return 0;
         }
 
+        if (args.Length > 0 && args[0] is "complete" or "--complete")
+        {
+            return RunComplete(config, args);
+        }
+
         var pipeName = GetOption(args, "--pipe") ?? "tercmd-default";
         return await ServeAsync(config, pipeName).ConfigureAwait(false);
     }
@@ -69,6 +74,17 @@ internal static partial class Program
         using var session = new PwshSession("headless", config, WriteConsole, _ => { });
         var result = await session.ExecuteAsync(script).ConfigureAwait(false);
         return result.Success ? 0 : 1;
+    }
+
+    private static int RunComplete(TerCmdConfig config, string[] args)
+    {
+        var input = args.Length > 1 ? args[1] : string.Empty;
+        var cursor = args.Length > 2 && int.TryParse(args[2], out var parsed) ? parsed : input.Length;
+        TerCmdRuntime.Config = config;
+        using var session = new PwshSession("complete", config, _ => { }, _ => { });
+        var result = session.Complete(input, cursor);
+        Console.WriteLine(RpcJson.Serialize(result));
+        return 0;
     }
 
     private static void WriteConsole(RenderOp operation)

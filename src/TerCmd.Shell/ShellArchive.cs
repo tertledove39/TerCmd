@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using TerCmd.Contracts.Config;
 using TerCmd.Contracts.Render;
 
@@ -7,13 +8,16 @@ namespace TerCmd.Shell;
 
 /// <summary>
 /// Archives the full terminal transcript of one session to
-/// %APPDATA%\TerCmd\archive\&lt;terminalId&gt;_&lt;timestamp&gt;.log.
+/// &lt;appDir&gt;\archive\&lt;terminalId&gt;_&lt;timestamp&gt;.log using a background writer so disk I/O
+/// never stalls the IPC receive loop.
 /// Clearing the screen only clears the view; the archive keeps the history.
 /// </summary>
 public sealed partial class ShellArchive : IDisposable
 {
-    private readonly object _gate = new();
+    private readonly Channel<string>? _queue;
+    private readonly Task? _writerTask;
     private readonly StreamWriter? _writer;
+    private int _disposed;
 
     public ShellArchive(string terminalId, string version)
     {
@@ -29,8 +33,16 @@ public sealed partial class ShellArchive : IDisposable
 
             DirectoryPath = candidate;
             FilePath = Path.Combine(candidate, $"{terminalId}_{DateTime.Now:yyyyMMdd_HHmmss}.log");
-            _writer = new StreamWriter(FilePath, append: true, new UTF8Encoding(false)) { AutoFlush = true };
+            _writer = new StreamWriter(FilePath, append: true, new UTF8Encoding(false), bufferSize: 16 * 1024);
             _writer.WriteLine($"# ===== TerCmd {version} · 终端 {terminalId} · {DateTime.Now:yyyy-MM-dd HH:mm:ss} =====");
+            _writer.Flush();
+
+            _queue = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
+            {
+                SingleReader = true,
+                SingleWriter = false,
+            });
+            _writerTask = Task.Run(FlushLoopAsync);
             return;
         }
         catch (Exception ex)
@@ -79,21 +91,37 @@ public sealed partial class ShellArchive : IDisposable
 
     private void Write(string text)
     {
-        if (text.Length == 0)
+        if (text.Length == 0 || _queue is null)
         {
             return;
         }
 
-        lock (_gate)
+        _queue.Writer.TryWrite(text);
+    }
+
+    private async Task FlushLoopAsync()
+    {
+        if (_queue is null || _writer is null)
         {
-            try
+            return;
+        }
+
+        var reader = _queue.Reader;
+        try
+        {
+            while (await reader.WaitToReadAsync().ConfigureAwait(false))
             {
-                _writer?.WriteLine(text);
+                while (reader.TryRead(out var line))
+                {
+                    await _writer.WriteLineAsync(line).ConfigureAwait(false);
+                }
+
+                await _writer.FlushAsync().ConfigureAwait(false);
             }
-            catch
-            {
-                // archiving must never break the terminal
-            }
+        }
+        catch
+        {
+            // archiving must never break the terminal
         }
     }
 
@@ -178,16 +206,28 @@ public sealed partial class ShellArchive : IDisposable
 
     public void Dispose()
     {
-        lock (_gate)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
-            try
-            {
-                _writer?.Dispose();
-            }
-            catch
-            {
-                // ignore
-            }
+            return;
+        }
+
+        try
+        {
+            _queue?.Writer.TryComplete();
+            _writerTask?.Wait(1500);
+        }
+        catch
+        {
+            // ignore
+        }
+
+        try
+        {
+            _writer?.Dispose();
+        }
+        catch
+        {
+            // ignore
         }
     }
 }

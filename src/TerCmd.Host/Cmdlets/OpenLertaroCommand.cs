@@ -25,7 +25,7 @@ public sealed class OpenLertaroCommand : PSCmdlet
         var uri = "lertaro://search/" + Uri.EscapeDataString(query);
         try
         {
-            Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true });
+            TerCmdShell.OpenUri(uri);
             WriteObject($"已在 Lertaro 中搜索：{query}");
         }
         catch (Exception ex)

@@ -78,17 +78,17 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
         }
 
         var scanned = 0;
-        IEnumerable<string> Enumerate()
+        IEnumerable<FileSystemInfo> Enumerate()
         {
-            var queue = new Queue<(string Path, int Depth)>();
-            queue.Enqueue((root, 0));
+            var queue = new Queue<(DirectoryInfo Dir, int Depth)>();
+            queue.Enqueue((new DirectoryInfo(root), 0));
             while (queue.Count > 0)
             {
                 var (directory, depth) = queue.Dequeue();
-                IEnumerable<string> entries;
+                IEnumerable<FileSystemInfo> entries;
                 try
                 {
-                    entries = Directory.EnumerateFileSystemEntries(directory);
+                    entries = directory.EnumerateFileSystemInfos();
                 }
                 catch
                 {
@@ -110,19 +110,10 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
                         continue;
                     }
 
-                    try
+                    if (entry is DirectoryInfo childDir &&
+                        (childDir.Attributes & (FileAttributes.ReparsePoint | FileAttributes.System)) == 0)
                     {
-                        var attributes = File.GetAttributes(entry);
-                        if (attributes.HasFlag(FileAttributes.Directory) &&
-                            !attributes.HasFlag(FileAttributes.ReparsePoint) &&
-                            !attributes.HasFlag(FileAttributes.System))
-                        {
-                            queue.Enqueue((entry, depth + 1));
-                        }
-                    }
-                    catch
-                    {
-                        // ignore unreadable entries
+                        queue.Enqueue((childDir, depth + 1));
                     }
                 }
             }
@@ -131,10 +122,11 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
         var matches = new List<Match>();
         try
         {
-            foreach (var entry in Enumerate())
+            foreach (var info in Enumerate())
             {
-                var name = System.IO.Path.GetFileName(entry);
-                var isDirectory = Directory.Exists(entry);
+                var name = info.Name;
+                var entry = info.FullName;
+                var isDirectory = info is DirectoryInfo;
                 if (Files.IsPresent && isDirectory)
                 {
                     continue;
@@ -150,7 +142,7 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
                     continue;
                 }
 
-                var extension = isDirectory ? string.Empty : System.IO.Path.GetExtension(entry);
+                var extension = isDirectory ? string.Empty : info.Extension;
                 if (parsed.AllowedExtensions.Count > 0 &&
                     !parsed.AllowedExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
                 {
@@ -212,7 +204,7 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
                     }
                 }
 
-                matches.Add(new Match(entry, name, isDirectory, score));
+                matches.Add(new Match(info, entry, name, isDirectory, score));
             }
         }
         catch (Exception ex)
@@ -225,77 +217,97 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
 
         if ((Open.IsPresent || Reveal.IsPresent) && ordered.Count > 0)
         {
-            var target = ordered.ElementAtOrDefault(Math.Max(1, Index) - 1) ?? ordered[0];
-            try
+            if (Index < 1 || Index > ordered.Count)
             {
-                if (Open.IsPresent)
-                {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(target.Path)
-                    {
-                        UseShellExecute = true,
-                    });
-                    WriteObject($"\u001b[36m已打开：\u001b[0m{target.Path}");
-                }
-                else
-                {
-                    RevealInExplorer(target.Path);
-                    WriteObject($"\u001b[36m已在资源管理器中定位：\u001b[0m{target.Path}");
-                }
+                WriteError(new ErrorRecord(
+                    new ArgumentOutOfRangeException(nameof(Index), $"序号 {Index} 超出范围（共 {ordered.Count} 项）。"),
+                    "IndexOutOfRange",
+                    ErrorCategory.InvalidArgument,
+                    Index));
             }
-            catch (Exception ex)
+            else
             {
-                WriteError(new ErrorRecord(ex, "OpenFailed", ErrorCategory.NotSpecified, target.Path));
+                var target = ordered[Index - 1];
+                try
+                {
+                    if (Open.IsPresent)
+                    {
+                        if (System.IO.Directory.Exists(target.Path))
+                        {
+                            // A folder "opens" by entering it in the terminal (no Explorer launch needed).
+                            SessionState.Path.SetLocation(target.Path);
+                            WriteObject($"\u001b[36m已进入目录：\u001b[0m{target.Path}");
+                        }
+                        else
+                        {
+                            TerCmdShell.OpenFile(target.Path);
+                            WriteObject($"\u001b[36m已打开：\u001b[0m{target.Path}");
+                        }
+                    }
+                    else
+                    {
+                        if (TerCmdShell.TryRevealInExplorer(target.Path))
+                        {
+                            WriteObject($"\u001b[36m已在资源管理器中定位：\u001b[0m{target.Path}");
+                        }
+                        else
+                        {
+                            var directory = System.IO.Directory.Exists(target.Path)
+                                ? target.Path
+                                : System.IO.Path.GetDirectoryName(target.Path);
+                            if (!string.IsNullOrEmpty(directory) && System.IO.Directory.Exists(directory))
+                            {
+                                SessionState.Path.SetLocation(directory);
+                                WriteWarning($"无法在资源管理器中显示，已进入目录：{directory}");
+                            }
+                            else
+                            {
+                                throw new InvalidOperationException($"无法在资源管理器中定位：{target.Path}");
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteError(new ErrorRecord(ex, "OpenFailed", ErrorCategory.NotSpecified, target.Path));
+                }
             }
         }
 
+        var cached = new List<PSObject>(ordered.Count);
         for (var i = 0; i < ordered.Count; i++)
         {
             var match = ordered[i];
-            var info = match.IsDirectory ? null : new FileInfo(match.Path);
+            var file = match.Info as FileInfo;
             var row = new PSObject();
             row.TypeNames.Insert(0, "TerCmd.FindResult");
             row.Properties.Add(new PSNoteProperty("序号", i + 1));
             row.Properties.Add(new PSNoteProperty("名称", match.Name));
             row.Properties.Add(new PSNoteProperty("路径", match.Path));
             row.Properties.Add(new PSNoteProperty("类型", match.IsDirectory ? "目录" : "文件"));
-            row.Properties.Add(new PSNoteProperty("大小", match.IsDirectory ? string.Empty : FormatSize(info?.Length ?? 0)));
-            row.Properties.Add(new PSNoteProperty("修改时间", match.IsDirectory
-                ? Directory.GetLastWriteTime(match.Path).ToString("yyyy/MM/dd HH:mm", CultureInfo.CurrentCulture)
-                : info!.LastWriteTime.ToString("yyyy/MM/dd HH:mm", CultureInfo.CurrentCulture)));
-            // Hidden by TerCmd's renderer but used by `Invoke-Item` / `Get-Item` pipeline binding.
+            row.Properties.Add(new PSNoteProperty("大小", match.IsDirectory ? string.Empty : FormatSize(file?.Length ?? 0)));
+            row.Properties.Add(new PSNoteProperty("修改时间", match.Info.LastWriteTime.ToString("yyyy/MM/dd HH:mm", CultureInfo.CurrentCulture)));
+            // Hidden by TerCmd's renderer but used by `Invoke-Item` / `Get-Item` / `open` / `reveal` binding.
             row.Properties.Add(new PSNoteProperty("PSPath", match.Path));
+            cached.Add(row);
             WriteObject(row);
         }
+
+        SessionState.PSVariable.Set("global:__tercmd_lastFind", cached.ToArray());
 
         WriteVerbose($"扫描 {scanned} 项，命中 {matches.Count} 项，根目录 {root}");
         if (matches.Count == 0)
         {
             WriteObject($"\u001b[90m没有匹配项（扫描 {scanned} 项，根目录 {root}）\u001b[0m");
         }
-    }
-
-    private static void RevealInExplorer(string path)
-    {
-        var explorer = System.IO.Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-        try
+        else if (!Open.IsPresent && !Reveal.IsPresent)
         {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(explorer)
+            var sessionId = SessionState.PSVariable.GetValue(TerCmdRuntime.SessionVariableName) as string;
+            if (TerCmdRuntime.Get(sessionId) is { } context)
             {
-                Arguments = $"/select,\"{path}\"",
-                UseShellExecute = true,
-            });
-        }
-        catch
-        {
-            // Fallback: open the containing folder with the shell.
-            var directory = Directory.Exists(path) ? path : System.IO.Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(directory)
-                {
-                    UseShellExecute = true,
-                });
+                context.FlushPending?.Invoke();
+                context.Emit(new TerCmd.Contracts.Render.TextOp(
+                    $"\u001b[90m已缓存 {ordered.Count} 项：可直接 open <序号> / reveal <序号> / pick <序号>（如 open 1 或 pick 1 | Get-Content）\u001b[0m\n"));
             }
         }
     }
@@ -456,7 +468,7 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
         return unit == 0 ? $"{bytes}" : $"{size:0.##} {units[unit]}";
     }
 
-    private sealed record Match(string Path, string Name, bool IsDirectory, int Score);
+    private sealed record Match(FileSystemInfo Info, string Path, string Name, bool IsDirectory, int Score);
 
     private sealed record Term(bool Exact, bool Prefix, bool Suffix, bool WordBoundary, bool ExactName, string Text);
 
@@ -483,10 +495,10 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
 
             Func<Match, IComparable> key = SortKey switch
             {
-                "S" => match => Safe(() => match.IsDirectory ? 0L : new FileInfo(match.Path).Length),
-                "C" => match => Safe(() => match.IsDirectory ? Directory.GetCreationTime(match.Path) : File.GetCreationTime(match.Path)),
-                "A" => match => Safe(() => match.IsDirectory ? Directory.GetLastAccessTime(match.Path) : File.GetLastAccessTime(match.Path)),
-                _ => match => Safe(() => match.IsDirectory ? Directory.GetLastWriteTime(match.Path) : File.GetLastWriteTime(match.Path)),
+                "S" => match => Safe(() => match.Info is FileInfo file ? file.Length : 0L),
+                "C" => match => Safe(() => match.Info.CreationTime),
+                "A" => match => Safe(() => match.Info.LastAccessTime),
+                _ => match => Safe(() => match.Info.LastWriteTime),
             };
 
             return SortDescending ? list.OrderByDescending(key) : list.OrderBy(key);

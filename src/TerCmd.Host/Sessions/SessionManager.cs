@@ -32,6 +32,7 @@ public sealed class SessionManager : IAsyncDisposable
                 RpcMethods.Hello => HandleHello(request),
                 RpcMethods.SessionExecute => await HandleExecuteAsync(request).ConfigureAwait(false),
                 RpcMethods.SessionCancel => HandleCancel(request),
+                RpcMethods.SessionComplete => HandleComplete(request),
                 RpcMethods.UiResize => HandleResize(request),
                 RpcMethods.SessionReset => HandleReset(request),
                 _ => RpcJson.Failure(request.Id!.Value, -32601, $"未知方法：{request.Method}"),
@@ -88,8 +89,18 @@ public sealed class SessionManager : IAsyncDisposable
         return RpcJson.Success(request.Id!.Value, new { cancelled = true });
     }
 
-    private RpcEnvelope HandleResize(RpcEnvelope request)
+    private RpcEnvelope HandleComplete(RpcEnvelope request)
     {
+        var complete = Deserialize<CompleteParams>(request);
+        if (!TryGet(complete.SessionId, out var session))
+        {
+            return RpcJson.Success(request.Id!.Value, new CompleteResult([], complete.CursorPosition, 0));
+        }
+
+        return RpcJson.Success(request.Id!.Value, session.Complete(complete.Input, complete.CursorPosition));
+    }
+
+    private RpcEnvelope HandleResize(RpcEnvelope request)    {
         var resize = Deserialize<ResizeParams>(request);
         if (TryGet(resize.SessionId, out var session))
         {

@@ -25,7 +25,7 @@ public sealed class ShellConfig
     /// <summary>double-tilde | double-ctrl | alt-space</summary>
     public string HotkeyMode { get; set; } = "double-tilde";
 
-    public bool HideOnFocusLost { get; set; } = false;
+    public bool HideOnFocusLost { get; set; } = true;
 
     public bool StartWithWindows { get; set; } = false;
 

@@ -17,6 +17,9 @@ public sealed class PwshSession : IDisposable
     private readonly TerCmdPSHost _psHost;
     private readonly PwshConfig _config;
     private readonly Action<RenderOp> _emit;
+    private readonly string _appRoot;
+    private readonly string _toolsDir;
+    private readonly string _modulesDir;
     private PowerShell? _current;
     private CancellationTokenSource? _cts;
     private int _busy;
@@ -28,6 +31,27 @@ public sealed class PwshSession : IDisposable
         Id = id;
         _config = config.Pwsh;
         _emit = emit;
+
+        // Software directory layout: <root>\tools (portable tools) and <host>\Modules (built-in PS modules).
+        _appRoot = Environment.GetEnvironmentVariable("TERCMD_ROOT") is { Length: > 0 } configuredRoot
+            ? configuredRoot
+            : AppContext.BaseDirectory;
+
+        _toolsDir = Path.Combine(_appRoot, "tools");
+        _modulesDir = Path.Combine(AppContext.BaseDirectory, "Modules");
+        try
+        {
+            Directory.CreateDirectory(_toolsDir);
+        }
+        catch
+        {
+            // tools directory is optional
+        }
+
+        Environment.SetEnvironmentVariable("TERCMD_ROOT", _appRoot);
+        Environment.SetEnvironmentVariable("TERCMD_TOOLS", _toolsDir);
+        Environment.SetEnvironmentVariable("TERCMD_MODULES", _modulesDir);
+        RefreshPath(_toolsDir);
 
         ApplyModulePaths(_config);
 
@@ -44,6 +68,12 @@ public sealed class PwshSession : IDisposable
             AiDelta = aiDelta,
         });
         InitializeSession();
+        if (TerCmdShell.IsLowIntegrity())
+        {
+            _emit(new NoticeOp(
+                "检测到 TerCmd 以低完整性级别运行（沙箱/受限环境启动）：打开文件、调用外部程序可能失败。请从桌面快捷方式或资源管理器正常启动 TerCmd。",
+                "warn"));
+        }
     }
 
     public string Id { get; }
@@ -95,6 +125,46 @@ public sealed class PwshSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// Tab completion via PowerShell's TabExpansion2 (commands, parameters, paths, variables, modules).
+    /// Runs on the idle runspace; while a command is executing it returns no candidates.
+    /// </summary>
+    public CompleteResult Complete(string input, int cursorPosition)
+    {
+        if (string.IsNullOrEmpty(input) || IsBusy)
+        {
+            return new CompleteResult([], Math.Clamp(cursorPosition, 0, input?.Length ?? 0), 0);
+        }
+
+        try
+        {
+            using var powershell = PowerShell.Create();
+            powershell.Runspace = _runspace;
+            powershell.AddCommand("TabExpansion2")
+                .AddParameter("inputScript", input)
+                .AddParameter("cursorColumn", Math.Clamp(cursorPosition, 0, input.Length));
+            var results = powershell.Invoke();
+            if (results.Count == 0 || results[0].BaseObject is not CommandCompletion completion
+                || completion.CompletionMatches is not { Count: > 0 } matches)
+            {
+                return new CompleteResult([], cursorPosition, 0);
+            }
+
+            var texts = matches
+                .Select(match => match.CompletionText)
+                .Where(text => !string.IsNullOrEmpty(text))
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            return texts.Length == 0
+                ? new CompleteResult([], cursorPosition, 0)
+                : new CompleteResult(texts, completion.ReplacementIndex, completion.ReplacementLength);
+        }
+        catch
+        {
+            return new CompleteResult([], cursorPosition, 0);
+        }
+    }
+
     public async Task<ExecuteResult> ExecuteAsync(string script)
     {
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
@@ -105,6 +175,8 @@ public sealed class PwshSession : IDisposable
 
         var stopwatch = Stopwatch.StartNew();
         var objects = new List<PSObject>();
+        var objectCount = 0;
+        var emittedPlainText = false;
         var gate = new object();
         var hadErrors = false;
         _cts = new CancellationTokenSource();
@@ -113,9 +185,22 @@ public sealed class PwshSession : IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            void FlushPendingObjects()
+            {
+                lock (gate)
+                {
+                    if (objects.Count > 0)
+                    {
+                        ObjectRenderer.RenderAll(objects, _config.MaxTableRows, _emit);
+                        objects.Clear();
+                    }
+                }
+            }
+
             if (TerCmdRuntime.Get(Id) is { } context)
             {
                 context.ExecutionCancellation = cancellationToken;
+                context.FlushPending = FlushPendingObjects;
             }
 
             var effectiveScript = ScriptPreprocessor.Prepare(script, _cols);
@@ -129,9 +214,30 @@ public sealed class PwshSession : IDisposable
             {
                 var collection = (PSDataCollection<PSObject>)sender!;
                 var item = collection[args.Index];
+                if (ObjectRenderer.ShouldIgnore(item))
+                {
+                    return;
+                }
+
                 lock (gate)
                 {
-                    objects.Add(item);
+                    objectCount++;
+                    // Stream plain text immediately so long-running commands show output as it arrives.
+                    if (ObjectRenderer.TryFormatPlainText(item, out var plainText))
+                    {
+                        if (objects.Count > 0)
+                        {
+                            ObjectRenderer.RenderAll(objects, _config.MaxTableRows, _emit);
+                            objects.Clear();
+                        }
+
+                        _emit(new TextOp(plainText + "\n"));
+                        emittedPlainText = true;
+                    }
+                    else
+                    {
+                        objects.Add(item);
+                    }
                 }
             };
 
@@ -202,9 +308,13 @@ public sealed class PwshSession : IDisposable
                         _emit(new TextOp("\n"));
                     }
                 }
+                else if (emittedPlainText)
+                {
+                    // Streamed plain text lines already end with '\n'.
+                }
             }
 
-            return new ExecuteResult(success, stopwatch.Elapsed.TotalMilliseconds, objects.Count, ReadLastExitCode());
+            return new ExecuteResult(success, stopwatch.Elapsed.TotalMilliseconds, objectCount, ReadLastExitCode());
         }
         catch (OperationCanceledException)
         {
@@ -218,6 +328,11 @@ public sealed class PwshSession : IDisposable
         }
         finally
         {
+            if (TerCmdRuntime.Get(Id) is { } context)
+            {
+                context.FlushPending = null;
+            }
+
             _current = null;
             _cts?.Dispose();
             _cts = null;
@@ -299,6 +414,17 @@ public sealed class PwshSession : IDisposable
         script.AppendLine("$PSStyle.OutputRendering = [System.Management.Automation.OutputRendering]::Ansi");
         script.AppendLine("$env:TERM = 'xterm-256color'");
         script.AppendLine("$env:TERCMD = '1'");
+        // UTF-8 everywhere: console handles (best effort), PowerShell streams, Out-File default, Python child processes.
+        script.AppendLine("try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }");
+        script.AppendLine("try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }");
+        script.AppendLine("$OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
+        script.AppendLine("try { $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8' } catch { }");
+        script.AppendLine("$env:PYTHONIOENCODING = 'utf-8'");
+        // Portable tools directory on PATH (first), and built-in modules directory on PSModulePath.
+        script.AppendLine("if ($env:TERCMD_TOOLS -and (Test-Path -LiteralPath $env:TERCMD_TOOLS)) { $__tp = @($env:PATH -split ';'); if ($__tp.Count -eq 0 -or $__tp[0] -ne $env:TERCMD_TOOLS) { $env:PATH = $env:TERCMD_TOOLS + ';' + $env:PATH } }");
+        script.AppendLine("if ($env:TERCMD_MODULES -and (Test-Path -LiteralPath $env:TERCMD_MODULES) -and (($env:PSModulePath -split ';') -notcontains $env:TERCMD_MODULES)) { $env:PSModulePath = $env:TERCMD_MODULES + ';' + $env:PSModulePath }");
+        // Built-in modules: auto-import every module folder under Modules (TerCmd.Common/Batch/Media/Photo/Doc/Data/Net/Search/Session).
+        script.AppendLine("if ($env:TERCMD_MODULES -and (Test-Path -LiteralPath $env:TERCMD_MODULES)) { foreach ($__tercmdDir in (Get-ChildItem -LiteralPath $env:TERCMD_MODULES -Directory | Sort-Object Name)) { $__tercmdPsd1 = Join-Path $__tercmdDir.FullName ($__tercmdDir.Name + '.psd1'); if (Test-Path -LiteralPath $__tercmdPsd1) { try { Import-Module -Name $__tercmdPsd1 -Force -DisableNameChecking -ErrorAction Stop } catch { } } } }");
         // `help` in TerCmd means the TerCmd help (common commands + alias resolution), not Get-Help.
         script.AppendLine("if (Test-Path -LiteralPath Alias:help) { Remove-Item -LiteralPath Alias:help -Force -ErrorAction SilentlyContinue }");
         script.AppendLine("Set-Alias -Name help -Value Get-TerCmdHelp -Scope Global -Force");
@@ -308,9 +434,12 @@ public sealed class PwshSession : IDisposable
         script.AppendLine("Set-Alias -Name cls -Value Clear-TerCmd -Scope Global -Force");
         script.AppendLine("Set-Alias -Name clr -Value Clear-TerCmd -Scope Global -Force");
         script.AppendLine("function global:Clear-Host { Clear-TerCmd }");
-        // Convenience: open / reveal matched items (find output carries PSPath for pipeline binding).
-        script.AppendLine("Set-Alias -Name open -Value Invoke-Item -Scope Global -Force");
-        script.AppendLine("function global:reveal { param([Parameter(ValueFromPipeline = $true)] $__item) process { $__path = if ($__item -is [System.IO.FileSystemInfo]) { $__item.FullName } elseif ($__item.PSObject.Properties['PSPath']) { $__item.PSPath } else { [string]$__item }; $__explorer = Join-Path $env:WINDIR 'explorer.exe'; Start-Process -FilePath $__explorer -ArgumentList \"/select,`\"$__path`\"\" } }");
+        // Convenience: open / reveal / pick support paths, pipeline objects, and 1-based IDs from the last `find`.
+        // open/reveal delegate to Open-TerCmdPath (Shell COM / shell API), so folders open without launching explorer.exe.
+        script.AppendLine("function global:__tercmd_resolveTarget { param($__item) if ($null -eq $__item) { return $null }; if ($__item -is [System.IO.FileSystemInfo]) { return $__item.FullName }; if ($__item.PSObject.Properties['PSPath']) { return $__item.PSPath }; $__text = [string]$__item; if (($__item -is [int] -or $__item -is [long] -or $__text -match '^\\d+$') -and (-not (Test-Path -LiteralPath $__text))) { $__idx = [int]$__text; $__last = $global:__tercmd_lastFind; if ($null -eq $__last -or $__idx -lt 1 -or $__idx -gt $__last.Count) { throw \"没有对应的 find 结果序号：$__idx（当前缓存 $(@($__last).Count) 项）\" }; return $__last[$__idx - 1].PSPath }; return $__text }");
+        script.AppendLine("function global:open { [CmdletBinding()] param([Parameter(Position = 0, ValueFromPipeline = $true)] [object[]]$Target) process { foreach ($__t in @($Target)) { try { $__path = __tercmd_resolveTarget $__t; if ($__path) { Open-TerCmdPath -Path $__path } } catch { Write-Error $_ } } } }");
+        script.AppendLine("function global:reveal { [CmdletBinding()] param([Parameter(Position = 0, ValueFromPipeline = $true)] [object[]]$Target) process { foreach ($__t in @($Target)) { try { $__path = __tercmd_resolveTarget $__t; if ($__path) { Open-TerCmdPath -Path $__path -Reveal } } catch { Write-Error $_ } } } }");
+        script.AppendLine("function global:pick { [CmdletBinding()] param([Parameter(Mandatory = $true, Position = 0)] [int]$Index) try { $__path = __tercmd_resolveTarget $Index; if ($__path) { Get-Item -LiteralPath $__path } } catch { Write-Error $_ } }");
         script.AppendLine("Set-Location -LiteralPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))");
         if (_config.LoadProfile)
         {
@@ -344,6 +473,7 @@ public sealed class PwshSession : IDisposable
         state.Commands.Add(new SessionStateAliasEntry("lfind", "Find-TerCmdItem"));
         state.Commands.Add(new SessionStateCmdletEntry("Open-Lertaro", typeof(OpenLertaroCommand), null));
         state.Commands.Add(new SessionStateAliasEntry("lertaro", "Open-Lertaro"));
+        state.Commands.Add(new SessionStateCmdletEntry("Open-TerCmdPath", typeof(OpenTerCmdPathCommand), null));
 
         // Import the built-in modules that ship with the PowerShell SDK package.
         try
@@ -358,8 +488,45 @@ public sealed class PwshSession : IDisposable
         return state;
     }
 
-    private static void ApplyModulePaths(PwshConfig config)
+    /// <summary>
+    /// Puts the software tools directory first on PATH and picks up tool installations done after
+    /// this process started (registry PATH), so newly installed tools work without restarting TerCmd.
+    /// </summary>
+    private static void RefreshPath(string toolsDir)
     {
+        try
+        {
+            var parts = new List<string>();
+            void Add(string? value)
+            {
+                if (string.IsNullOrWhiteSpace(value))
+                {
+                    return;
+                }
+
+                foreach (var entry in value.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var trimmed = entry.Trim();
+                    if (trimmed.Length > 0 && !parts.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
+                    {
+                        parts.Add(trimmed);
+                    }
+                }
+            }
+
+            parts.Add(toolsDir);
+            Add(Environment.GetEnvironmentVariable("PATH"));
+            try { Add(Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User)); } catch { }
+            try { Add(Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine)); } catch { }
+            Environment.SetEnvironmentVariable("PATH", string.Join(';', parts));
+        }
+        catch
+        {
+            // PATH refresh is best-effort
+        }
+    }
+
+    private static void ApplyModulePaths(PwshConfig config)    {
         var paths = new List<string>();
         var existing = Environment.GetEnvironmentVariable("PSModulePath");
         if (!string.IsNullOrEmpty(existing))
@@ -368,6 +535,12 @@ public sealed class PwshSession : IDisposable
         }
 
         var candidates = new List<string>();
+        var builtinModules = Path.Combine(AppContext.BaseDirectory, "Modules");
+        if (Directory.Exists(builtinModules))
+        {
+            candidates.Add(builtinModules);
+        }
+
         var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         candidates.Add(Path.Combine(programFiles, "PowerShell", "7", "Modules"));
         candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "PowerShell", "Modules"));

@@ -1,58 +1,70 @@
 using System.Globalization;
 using System.Text;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using TerCmd.Contracts.Protocol;
 using TerCmd.Contracts.Render;
 
 namespace TerCmd.Shell.Terminal;
 
 /// <summary>
-/// Custom character-grid terminal surface: renders the buffer, the structured table blocks and the
-/// fixed input bar at the bottom. Owns the line editor state (history, caret, selection).
+/// Character-grid terminal surface: renders the output buffer/tables and hosts the bottom input bar.
+/// The input bar is a real WPF TextBox so system IME (Chinese etc.) works natively: inline composition
+/// text, candidate window at the caret, selection, paste and undo are handled by WPF/TSF.
 /// </summary>
-public sealed class TerminalControl : FrameworkElement
+public sealed class TerminalControl : Grid
 {
     private readonly TerminalTheme _theme = TerminalTheme.Dark;
     private readonly Typeface _typeface;
     private readonly double _fontSize;
     private readonly double _lineHeightRatio;
+    private readonly byte _bgAlpha;
     private readonly TerminalBuffer _buffer;
     private readonly VtParser _parser;
     private readonly Dictionary<uint, SolidColorBrush> _brushes = [];
+    private readonly Dictionary<uint, Pen> _pens = [];
     private readonly List<string> _history = [];
-    private readonly StringBuilder _input = new();
-    private readonly DispatcherTimer _caretTimer;
+    private readonly TextBox _inputBox;
+    private bool _renderPending;
+    private bool _suppressCompletionReset;
 
     private double _cellWidth = 8;
     private double _cellHeight = 16;
     private int _cols = 120;
     private int _rows = 30;
-    private bool _caretOn = true;
     private bool _running;
     private string _cwd = string.Empty;
     private string _version = "0.1.0";
     private string _terminalId = "T-0000";
     private string _aiStatus = string.Empty;
     private bool _lastCommandFailed;
-    private int _caret;
     private int _historyIndex = -1;
     private string _historyDraft = string.Empty;
     private CellPos? _selectionAnchor;
     private CellPos? _selectionFocus;
     private bool _selecting;
+    private readonly List<string> _completionMatches = [];
+    private int _completionIndex = -1;
+    private int _completionStart;
+    private int _completionLength;
+    private bool _completionPending;
 
-    public TerminalControl(string fontFamily, double fontSize, double lineHeightRatio = 1.28)
+    public TerminalControl(string fontFamily, double fontSize, double lineHeightRatio = 1.28, double opacity = 0.93)
     {
         _fontSize = Math.Max(9, fontSize);
         _lineHeightRatio = Math.Clamp(lineHeightRatio, 1.0, 2.0);
+        // Clamp background alpha so the overlay always remains readable and hit-testable.
+        _bgAlpha = (byte)Math.Clamp(Math.Round(opacity * 255.0), 51.0, 255.0);
         var family = new FontFamily(string.IsNullOrWhiteSpace(fontFamily) ? "Consolas" : fontFamily);
         _typeface = new Typeface(family, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
         Focusable = true;
         FocusVisualStyle = null;
         ClipToBounds = true;
         SnapsToDevicePixels = true;
+        Background = Brushes.Transparent;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
         TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
 
@@ -60,24 +72,39 @@ public sealed class TerminalControl : FrameworkElement
         _buffer = new TerminalBuffer(_cols, _rows, _theme.Foreground, _theme.Background);
         _parser = new VtParser(_buffer, _theme);
 
-        _caretTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        // Real TextBox for the input line: native IME/TSF support (Chinese/Japanese/Korean composition,
+        // candidate window at the caret), selection, clipboard, undo and horizontal scrolling.
+        _inputBox = new TextBox
         {
-            Interval = TimeSpan.FromMilliseconds(530),
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
+            Margin = new Thickness(0),
+            Foreground = Brush(_theme.Foreground),
+            CaretBrush = Brush(_theme.Accent),
+            SelectionBrush = Brush(_theme.Selection),
+            FontFamily = family,
+            FontSize = _fontSize,
+            AcceptsReturn = false,
+            AcceptsTab = false,
+            TextWrapping = TextWrapping.NoWrap,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            FocusVisualStyle = null,
+            IsUndoEnabled = true,
         };
-        _caretTimer.Tick += (_, _) =>
-        {
-            _caretOn = !_caretOn;
-            if (IsKeyboardFocused && !_running)
-            {
-                InvalidateVisual();
-            }
-        };
-        _caretTimer.Start();
+        TextOptions.SetTextFormattingMode(_inputBox, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(_inputBox, TextRenderingMode.Grayscale);
+        InputMethod.SetIsInputMethodEnabled(_inputBox, true);
+        _inputBox.TextChanged += OnInputTextChanged;
+        _inputBox.PreviewKeyDown += OnInputPreviewKeyDown;
+        Children.Add(_inputBox);
 
         Loaded += (_, _) =>
         {
             UpdateGridSize();
-            Focus();
+            _inputBox.Focus();
         };
     }
 
@@ -90,6 +117,9 @@ public sealed class TerminalControl : FrameworkElement
     public event Action<int, int>? Resized;
 
     public IReadOnlyList<string> History => _history;
+
+    /// <summary>Tab-completion provider: receives the current input and caret, returns candidates to cycle.</summary>
+    public Func<string, int, Task<CompleteResult>>? Completer { get; set; }
 
     public bool IsBusy => _running;
 
@@ -124,7 +154,7 @@ public sealed class TerminalControl : FrameworkElement
                 _fontSize,
                 Brushes.White,
                 PixelsPerDip);
-            _cellWidth = Math.Max(4, Math.Round(probe.WidthIncludingTrailingWhitespace));
+            _cellWidth = Math.Max(4, probe.WidthIncludingTrailingWhitespace);
             // Cell height must fit the full glyph box, otherwise the top row gets clipped.
             _cellHeight = Math.Max(
                 Math.Round(_fontSize * _lineHeightRatio),
@@ -155,6 +185,7 @@ public sealed class TerminalControl : FrameworkElement
         _cols = cols;
         _rows = rows;
         _buffer.Resize(cols, rows);
+        LayoutInputBox();
         Resized?.Invoke(cols, rows);
         InvalidateVisual();
     }
@@ -185,7 +216,22 @@ public sealed class TerminalControl : FrameworkElement
                 break;
         }
 
-        InvalidateVisual();
+        RequestRender();
+    }
+
+    private void RequestRender()
+    {
+        if (_renderPending)
+        {
+            return;
+        }
+
+        _renderPending = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+        {
+            _renderPending = false;
+            InvalidateVisual();
+        }));
     }
 
     public void SetRunning(bool running)
@@ -196,18 +242,23 @@ public sealed class TerminalControl : FrameworkElement
             _aiStatus = string.Empty;
         }
 
+        _inputBox.IsReadOnly = running;
+        _inputBox.Foreground = Brush(_running ? _theme.Dim : _theme.Foreground);
+        LayoutInputBox();
         InvalidateVisual();
     }
 
     public void SetAiStatus(string? text)
     {
         _aiStatus = text ?? string.Empty;
+        LayoutInputBox();
         InvalidateVisual();
     }
 
     public void SetCwd(string cwd)
     {
         _cwd = cwd;
+        LayoutInputBox();
         InvalidateVisual();
     }
 
@@ -236,9 +287,29 @@ public sealed class TerminalControl : FrameworkElement
 
     public void InsertText(string text)
     {
+        if (_running)
+        {
+            return;
+        }
+
         var sanitized = text.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
-        _input.Insert(_caret, sanitized);
-        _caret += sanitized.Length;
+        var start = _inputBox.SelectionStart;
+        var length = _inputBox.SelectionLength;
+        var current = _inputBox.Text;
+        if (start < 0 || start > current.Length)
+        {
+            start = current.Length;
+            length = 0;
+        }
+
+        if (length > current.Length - start)
+        {
+            length = current.Length - start;
+        }
+
+        var updated = current.Remove(start, length).Insert(start, sanitized);
+        ReplaceInputText(updated, start + sanitized.Length);
+        ResetCompletion();
         InvalidateVisual();
     }
 
@@ -266,9 +337,47 @@ public sealed class TerminalControl : FrameworkElement
     public void FocusInput()
     {
         Focus();
-        Keyboard.Focus(this);
-        _caretOn = true;
+        Keyboard.Focus(_inputBox);
+        _inputBox.Focus();
+        _inputBox.CaretIndex = Math.Clamp(_inputBox.CaretIndex, 0, _inputBox.Text.Length);
         InvalidateVisual();
+    }
+
+    /// <summary>Positions the input TextBox over the bottom bar (after the prompt, left of the status).</summary>
+    private void LayoutInputBox()
+    {
+        if (_inputBox is null || ActualWidth <= 0 || _cols <= 0)
+        {
+            return;
+        }
+
+        const int promptCells = 2;
+        var statusText = string.IsNullOrEmpty(_aiStatus) ? _cwd : _aiStatus;
+        var statusCells = statusText.Length == 0 ? 0 : CharWidth.StringWidth(statusText) + 2;
+        var availableCells = Math.Max(4, _cols - promptCells - statusCells);
+        var left = promptCells * _cellWidth;
+        var top = _rows * _cellHeight;
+        var width = Math.Max(24, Math.Min(availableCells * _cellWidth, Math.Max(24, ActualWidth - left - 6)));
+        var margin = new Thickness(left, top, 0, 0);
+        if (_inputBox.Margin != margin)
+        {
+            _inputBox.Margin = margin;
+        }
+
+        if (Math.Abs(_inputBox.Width - width) > 0.1)
+        {
+            _inputBox.Width = width;
+        }
+
+        if (Math.Abs(_inputBox.Height - _cellHeight) > 0.1)
+        {
+            _inputBox.Height = _cellHeight;
+        }
+
+        if (Math.Abs(_inputBox.FontSize - _fontSize) > 0.01)
+        {
+            _inputBox.FontSize = _fontSize;
+        }
     }
 
     // ---------------------------------------------------------------- rendering
@@ -281,7 +390,7 @@ public sealed class TerminalControl : FrameworkElement
             return;
         }
 
-        dc.DrawRectangle(Brush(_theme.Background), null, new Rect(0, 0, ActualWidth, ActualHeight));
+        dc.DrawRectangle(Brush(_theme.Background, _bgAlpha), null, new Rect(0, 0, ActualWidth, ActualHeight));
         RenderBuffer(dc);
         RenderInputBar(dc);
     }
@@ -296,8 +405,50 @@ public sealed class TerminalControl : FrameworkElement
         {
             var line = _buffer.Line(top + row);
             var y = row * _cellHeight;
-            var col = 0;
             var limit = Math.Min(line.Length, _cols);
+
+            // Pass 1: cell backgrounds. Selection is only a background overlay here; glyph layout
+            // (pass 2) never depends on selection, so selecting text no longer shifts it sideways.
+            var backgroundCol = 0;
+            while (backgroundCol < limit)
+            {
+                var cell = line[backgroundCol];
+                if (cell.IsContinuation)
+                {
+                    backgroundCol++;
+                    continue;
+                }
+
+                var background = BackgroundOf(cell, top + row, backgroundCol);
+                var start = backgroundCol;
+                backgroundCol += Math.Max(1, CharWidth.Of(cell.Char));
+                while (backgroundCol < limit)
+                {
+                    var next = line[backgroundCol];
+                    if (next.IsContinuation)
+                    {
+                        backgroundCol++;
+                        continue;
+                    }
+
+                    if (BackgroundOf(next, top + row, backgroundCol) != background)
+                    {
+                        break;
+                    }
+
+                    backgroundCol += Math.Max(1, CharWidth.Of(next.Char));
+                }
+
+                if (background != _theme.Background)
+                {
+                    dc.DrawRectangle(Brush(background), null,
+                        new Rect(start * _cellWidth, y, (backgroundCol - start) * _cellWidth, _cellHeight));
+                }
+            }
+
+            // Pass 2: glyphs grouped by foreground + attributes only; wide characters are drawn
+            // individually so they stay pinned to their grid columns.
+            var col = 0;
             while (col < limit)
             {
                 var cell = line[col];
@@ -307,14 +458,26 @@ public sealed class TerminalControl : FrameworkElement
                     continue;
                 }
 
-                var selected = IsSelected(top + row, col);
-                var background = selected
-                    ? _theme.Selection
-                    : cell.Attributes.HasFlag(CellAttributes.Reverse)
-                        ? cell.Fg
-                        : cell.Bg;
+                var cellWidth = CharWidth.Of(cell.Char);
+                if (cellWidth <= 0)
+                {
+                    col++;
+                    continue;
+                }
 
-                var start = col;
+                var foreground = ForegroundOf(cell);
+                if (cellWidth >= 2)
+                {
+                    if (!char.IsWhiteSpace(cell.Char))
+                    {
+                        DrawText(dc, cell.Char.ToString(), col, y, foreground, dpi, cell.Attributes);
+                    }
+
+                    col += cellWidth;
+                    continue;
+                }
+
+                var runStart = col;
                 var builder = new StringBuilder();
                 while (col < limit)
                 {
@@ -325,42 +488,102 @@ public sealed class TerminalControl : FrameworkElement
                         continue;
                     }
 
-                    if (IsSelected(top + row, col) != selected)
+                    if (CharWidth.Of(current.Char) != 1)
                     {
                         break;
                     }
 
-                    if (current.Fg != cell.Fg || current.Bg != cell.Bg || current.Attributes != cell.Attributes)
+                    if (ForegroundOf(current) != foreground || current.Attributes != cell.Attributes)
                     {
                         break;
                     }
 
                     builder.Append(current.Char);
-                    col += CharWidth.Of(current.Char) is 2 ? 2 : 1;
-                }
-
-                if (background != _theme.Background)
-                {
-                    dc.DrawRectangle(Brush(background), null,
-                        new Rect(start * _cellWidth, y, (col - start) * _cellWidth, _cellHeight));
+                    col++;
                 }
 
                 if (builder.Length > 0 && !string.IsNullOrWhiteSpace(builder.ToString()))
                 {
-                    var foreground = selected
-                        ? _theme.Foreground
-                        : cell.Attributes.HasFlag(CellAttributes.Reverse)
-                            ? cell.Bg
-                            : cell.Fg;
-
-                    DrawText(dc, builder.ToString(), start, y, foreground, dpi, cell.Attributes);
+                    DrawText(dc, builder.ToString(), runStart, y, foreground, dpi, cell.Attributes);
                 }
             }
         }
     }
 
+    private uint BackgroundOf(TerminalCell cell, int row, int col)
+    {
+        if (IsSelected(row, col))
+        {
+            return _theme.Selection;
+        }
+
+        return cell.Attributes.HasFlag(CellAttributes.Reverse) ? cell.Fg : cell.Bg;
+    }
+
+    private static uint ForegroundOf(TerminalCell cell) =>
+        cell.Attributes.HasFlag(CellAttributes.Reverse) ? cell.Bg : cell.Fg;
+
+    /// <summary>Draws text aligned to the character grid: narrow runs as one FormattedText, wide chars separately.</summary>
+    private void DrawGridText(DrawingContext dc, string text, int startCol, double y, uint foreground, double dpi, CellAttributes attributes)
+    {
+        var col = startCol;
+        var runStart = col;
+        var builder = new StringBuilder();
+
+        void Flush()
+        {
+            if (builder.Length == 0)
+            {
+                return;
+            }
+
+            var run = builder.ToString();
+            builder.Clear();
+            if (!string.IsNullOrWhiteSpace(run))
+            {
+                DrawText(dc, run, runStart, y, foreground, dpi, attributes);
+            }
+        }
+
+        foreach (var ch in text)
+        {
+            var width = CharWidth.Of(ch);
+            if (width != 1)
+            {
+                Flush();
+                if (width >= 2)
+                {
+                    if (!char.IsWhiteSpace(ch))
+                    {
+                        DrawText(dc, ch.ToString(), col, y, foreground, dpi, attributes);
+                    }
+
+                    col += width;
+                }
+
+                runStart = col;
+                continue;
+            }
+
+            if (builder.Length == 0)
+            {
+                runStart = col;
+            }
+
+            builder.Append(ch);
+            col++;
+        }
+
+        Flush();
+    }
+
     private void DrawText(DrawingContext dc, string text, int col, double y, uint foreground, double dpi, CellAttributes attributes)
     {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
         var formatted = new FormattedText(
             text,
             CultureInfo.CurrentUICulture,
@@ -370,8 +593,10 @@ public sealed class TerminalControl : FrameworkElement
             Brush(foreground),
             dpi)
         {
-            MaxTextWidth = Math.Max(_cellWidth, (_cols - col) * _cellWidth),
-            MaxTextHeight = _cellHeight,
+            // Do not constrain width/height: runs are already sliced to the grid, and MaxTextWidth
+            // could wrap the last glyph of a run onto a clipped second line.
+            MaxTextWidth = 100000,
+            MaxTextHeight = 100000,
             Trimming = TextTrimming.None,
         };
 
@@ -380,17 +605,18 @@ public sealed class TerminalControl : FrameworkElement
 
         if (attributes.HasFlag(CellAttributes.Underline))
         {
-            var pen = new Pen(Brush(foreground), 1);
-            dc.DrawLine(pen, new Point(col * _cellWidth, y + _cellHeight - 2),
-                new Point(col * _cellWidth + formatted.WidthIncludingTrailingWhitespace, y + _cellHeight - 2));
+            dc.DrawLine(UnderlinePen(foreground), new Point(col * _cellWidth, y + _cellHeight - 2),
+                new Point(col * _cellWidth + Math.Min(formatted.WidthIncludingTrailingWhitespace, (_cols - col) * _cellWidth), y + _cellHeight - 2));
         }
     }
 
     private void RenderInputBar(DrawingContext dc)
     {
+        LayoutInputBox();
         var barTop = _rows * _cellHeight;
         var barHeight = Math.Min(_cellHeight, Math.Max(_cellHeight, ActualHeight - barTop));
-        dc.DrawRectangle(Brush(_theme.InputBarBackground), null, new Rect(0, barTop, ActualWidth, barHeight));
+        var inputAlpha = (byte)Math.Min(255, _bgAlpha + 12);
+        dc.DrawRectangle(Brush(_theme.InputBarBackground, inputAlpha), null, new Rect(0, barTop, ActualWidth, barHeight));
         dc.DrawRectangle(Brush(_theme.Accent, 0x55), null, new Rect(0, barTop, ActualWidth, 1));
 
         var promptText = _running ? "\u23F5 " : "\u276F ";
@@ -399,32 +625,20 @@ public sealed class TerminalControl : FrameworkElement
         DrawText(dc, promptText, 0, barTop, promptColor, dpi, CellAttributes.Bold);
         var promptWidth = CharWidth.StringWidth(promptText) * _cellWidth;
 
-        var statusText = string.IsNullOrEmpty(_aiStatus) ? _cwd : _aiStatus;
-        var statusCells = statusText.Length == 0 ? 0 : CharWidth.StringWidth(statusText) + 2;
-        var availableCells = Math.Max(4, _cols - CharWidth.StringWidth(promptText) - statusCells);
-        var inputText = _input.ToString();
-        var caretWidth = CharWidth.StringWidth(inputText[..Math.Clamp(_caret, 0, inputText.Length)]);
-        var scrollCells = caretWidth >= availableCells ? caretWidth - availableCells + 1 : 0;
-        var visibleText = SliceByCells(inputText, scrollCells, availableCells);
-
-        var textColor = _input.Length == 0 ? _theme.Dim : _theme.Foreground;
-        var inputTextShown = _input.Length == 0 ? "输入命令，双击 ~ 可随时唤出/隐藏" : visibleText;
-        DrawText(dc, inputTextShown, CharWidth.StringWidth(promptText), barTop, textColor, dpi, CellAttributes.None);
-
-        if (IsKeyboardFocused && _caretOn && !_running)
+        // The editable text, caret, selection and IME composition are rendered by the input TextBox child.
+        if (string.IsNullOrEmpty(_inputBox.Text))
         {
-            var caretX = promptWidth + Math.Max(0, caretWidth - scrollCells) * _cellWidth;
-            var barWidth = Math.Max(2, Math.Round(_cellWidth * 0.16));
-            dc.DrawRectangle(Brush(_theme.Accent), null, new Rect(caretX, barTop + 2, barWidth, barHeight - 4));
+            DrawGridText(dc, "输入命令，双击 ~ 可随时唤出/隐藏", CharWidth.StringWidth(promptText), barTop, _theme.Dim, dpi, CellAttributes.None);
         }
 
+        var statusText = string.IsNullOrEmpty(_aiStatus) ? _cwd : _aiStatus;
         if (statusText.Length > 0)
         {
             var statusWidth = CharWidth.StringWidth(statusText) * _cellWidth;
             var x = Math.Max(promptWidth, ActualWidth - statusWidth - 6);
             var statusCol = (int)(x / _cellWidth);
             var color = string.IsNullOrEmpty(_aiStatus) ? _theme.Dim : _theme.Accent;
-            DrawText(dc, SliceByCells(statusText, 0, Math.Max(0, _cols - statusCol)), statusCol, barTop, color, dpi,
+            DrawGridText(dc, SliceByCells(statusText, 0, Math.Max(0, _cols - statusCol)), statusCol, barTop, color, dpi,
                 string.IsNullOrEmpty(_aiStatus) ? CellAttributes.None : CellAttributes.Bold);
         }
     }
@@ -676,7 +890,7 @@ public sealed class TerminalControl : FrameworkElement
             return;
         }
 
-        var command = _input.ToString().Trim();
+        var command = _inputBox.Text.Trim();
         if (command.Length == 0)
         {
             return;
@@ -684,8 +898,8 @@ public sealed class TerminalControl : FrameworkElement
 
         AddHistory(command);
         _parser.Feed($"\u001b[36m\u276F\u001b[0m {command}\n");
-        _input.Clear();
-        _caret = 0;
+        ResetCompletion();
+        ReplaceInputText(string.Empty, 0);
         _historyIndex = -1;
         InvalidateVisual();
         CommandSubmitted?.Invoke(command);
@@ -714,7 +928,7 @@ public sealed class TerminalControl : FrameworkElement
 
         if (_historyIndex < 0)
         {
-            _historyDraft = _input.ToString();
+            _historyDraft = _inputBox.Text;
             _historyIndex = _history.Count - 1;
         }
         else if (_historyIndex > 0)
@@ -746,65 +960,183 @@ public sealed class TerminalControl : FrameworkElement
 
     private void SetInput(string text)
     {
-        _input.Clear();
-        _input.Append(text);
-        _caret = _input.Length;
+        ResetCompletion();
+        ReplaceInputText(text, text.Length);
         InvalidateVisual();
     }
 
-    private void HandleCommandKey(KeyEventArgs e)
+    /// <summary>Writes the input TextBox without resetting an in-progress completion cycle.</summary>
+    private void ReplaceInputText(string text, int caretIndex)
+    {
+        _suppressCompletionReset = true;
+        try
+        {
+            if (!string.Equals(_inputBox.Text, text, StringComparison.Ordinal))
+            {
+                _inputBox.Text = text;
+            }
+
+            _inputBox.CaretIndex = Math.Clamp(caretIndex, 0, text.Length);
+        }
+        finally
+        {
+            _suppressCompletionReset = false;
+        }
+    }
+
+    private void OnInputTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!_suppressCompletionReset)
+        {
+            ResetCompletion();
+            _historyIndex = -1;
+            _historyDraft = string.Empty;
+        }
+
+        InvalidateVisual();
+    }
+
+    private void ResetCompletion()
+    {
+        _completionMatches.Clear();
+        _completionIndex = -1;
+        _completionStart = 0;
+        _completionLength = 0;
+    }
+
+    /// <summary>
+    /// Tab / Shift+Tab completion: first press asks the host (PowerShell TabExpansion2 + TerCmd frontend
+    /// commands); following presses cycle through the candidates. Any edit resets the cycle.
+    /// </summary>
+    private async Task HandleTabAsync(bool reverse)
+    {
+        if (_running || Completer is null)
+        {
+            return;
+        }
+
+        if (_completionMatches.Count > 0 && _completionIndex >= 0
+            && _inputBox.CaretIndex == _completionStart + _completionLength
+            && _completionStart + _completionLength <= _inputBox.Text.Length
+            && string.CompareOrdinal(_inputBox.Text.Substring(_completionStart, _completionLength), _completionMatches[_completionIndex]) == 0)
+        {
+            CycleCompletion(reverse ? -1 : 1);
+            return;
+        }
+
+        if (_completionPending)
+        {
+            return;
+        }
+
+        _completionPending = true;
+        var input = _inputBox.Text;
+        var caret = _inputBox.CaretIndex;
+        CompleteResult result;
+        try
+        {
+            result = await Completer(input, caret);
+        }
+        catch
+        {
+            result = new CompleteResult([], caret, 0);
+        }
+        finally
+        {
+            _completionPending = false;
+        }
+
+        if (_running || _inputBox.CaretIndex != caret || !_inputBox.Text.Equals(input, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        ApplyCompletion(result, reverse);
+    }
+
+    private void ApplyCompletion(CompleteResult result, bool reverse)
+    {
+        var matches = result.Completions;
+        if (matches is null || matches.Length == 0)
+        {
+            return;
+        }
+
+        var text = _inputBox.Text;
+        var start = Math.Clamp(result.ReplacementStart, 0, text.Length);
+        var length = Math.Clamp(result.ReplacementLength, 0, text.Length - start);
+        _completionMatches.Clear();
+        _completionMatches.AddRange(matches);
+        _completionStart = start;
+        _completionIndex = reverse && matches.Length > 1 ? matches.Length - 1 : 0;
+        ReplaceToken(_completionStart, length, _completionMatches[_completionIndex]);
+        if (_completionMatches.Count <= 1)
+        {
+            ResetCompletion();
+        }
+    }
+
+    private void CycleCompletion(int direction)
+    {
+        if (_completionMatches.Count == 0 || _completionIndex < 0)
+        {
+            return;
+        }
+
+        _completionIndex = (_completionIndex + direction + _completionMatches.Count) % _completionMatches.Count;
+        ReplaceToken(_completionStart, _completionLength, _completionMatches[_completionIndex]);
+    }
+
+    private void ReplaceToken(int start, int length, string text)
+    {
+        var current = _inputBox.Text;
+        if (start < 0 || start > current.Length)
+        {
+            return;
+        }
+
+        if (length > current.Length - start)
+        {
+            length = current.Length - start;
+        }
+
+        var updated = current.Remove(start, length).Insert(start, text);
+        _completionLength = text.Length;
+        ReplaceInputText(updated, start + text.Length);
+        InvalidateVisual();
+    }
+
+    /// <summary>
+    /// Key handling on the input TextBox: Enter/Esc/Tab/history/scroll/copy/paste shortcuts. Everything
+    /// else (characters, IME composition, Backspace/Delete, Left/Right/Home/End, selection, undo) is
+    /// handled natively by the TextBox, so Chinese IME keys never trigger terminal shortcuts.
+    /// </summary>
+    private void OnInputPreviewKeyDown(object sender, KeyEventArgs e)
     {
         var control = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         var shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
-
         switch (e.Key)
         {
             case Key.Escape:
                 HideRequested?.Invoke();
                 e.Handled = true;
-                return;
+                break;
 
             case Key.Enter:
-                Submit();
-                e.Handled = true;
-                return;
-
-            case Key.Back:
-                if (_caret > 0)
+                if (!_running)
                 {
-                    _input.Remove(_caret - 1, 1);
-                    _caret--;
+                    Submit();
                 }
 
                 e.Handled = true;
                 break;
 
-            case Key.Delete:
-                if (_caret < _input.Length)
+            case Key.Tab:
+                if (!_running)
                 {
-                    _input.Remove(_caret, 1);
+                    _ = HandleTabAsync(shift);
                 }
 
-                e.Handled = true;
-                break;
-
-            case Key.Left:
-                _caret = Math.Max(0, _caret - 1);
-                e.Handled = true;
-                break;
-
-            case Key.Right:
-                _caret = Math.Min(_input.Length, _caret + 1);
-                e.Handled = true;
-                break;
-
-            case Key.Home:
-                _caret = 0;
-                e.Handled = true;
-                break;
-
-            case Key.End:
-                _caret = _input.Length;
                 e.Handled = true;
                 break;
 
@@ -818,21 +1150,17 @@ public sealed class TerminalControl : FrameworkElement
                 e.Handled = true;
                 break;
 
-            case Key.Tab:
-                _input.Insert(_caret, "    ");
-                _caret += 4;
-                e.Handled = true;
-                break;
-
             case Key.PageUp:
                 _buffer.ScrollView(-_rows / 2);
                 ClearSelection();
+                InvalidateVisual();
                 e.Handled = true;
                 break;
 
             case Key.PageDown:
                 _buffer.ScrollView(_rows / 2);
                 ClearSelection();
+                InvalidateVisual();
                 e.Handled = true;
                 break;
 
@@ -840,26 +1168,20 @@ public sealed class TerminalControl : FrameworkElement
                 if (_running)
                 {
                     CancelRequested?.Invoke();
+                    e.Handled = true;
                 }
-                else if (shift)
+                else if (HasBufferSelection())
                 {
                     CopySelection();
+                    e.Handled = true;
                 }
-                else
+                else if (_inputBox.SelectionLength == 0)
                 {
-                    var selection = GetSelectionText();
-                    if (selection.Length > 0)
-                    {
-                        CopySelection();
-                    }
-                    else
-                    {
-                        _input.Clear();
-                        _caret = 0;
-                    }
+                    ReplaceInputText(string.Empty, 0);
+                    ResetCompletion();
+                    e.Handled = true;
                 }
 
-                e.Handled = true;
                 break;
 
             case Key.V when control:
@@ -872,46 +1194,14 @@ public sealed class TerminalControl : FrameworkElement
                 e.Handled = true;
                 break;
 
-            case Key.A when control:
-                _selectionAnchor = new CellPos(_buffer.ViewTop, 0);
-                _selectionFocus = new CellPos(_buffer.TotalLines - 1, _buffer.Cols - 1);
-                e.Handled = true;
-                break;
-
             case Key.Insert when shift:
                 InsertText(GetClipboardText());
                 e.Handled = true;
                 break;
         }
-
-        if (e.Handled)
-        {
-            InvalidateVisual();
-        }
     }
 
-    protected override void OnKeyDown(KeyEventArgs e)
-    {
-        base.OnKeyDown(e);
-        if (e.Handled)
-        {
-            return;
-        }
-
-        HandleCommandKey(e);
-    }
-
-    protected override void OnTextInput(TextCompositionEventArgs e)
-    {
-        base.OnTextInput(e);
-        if (!string.IsNullOrEmpty(e.Text) && !e.Text.Contains('\u001b'))
-        {
-            InsertText(e.Text);
-            e.Handled = true;
-            InvalidateVisual();
-        }
-    }
-
+    private bool HasBufferSelection() => _selectionAnchor is not null && _selectionFocus is not null;
     private void CopySelection()
     {
         var text = GetSelectionText();
@@ -956,25 +1246,27 @@ public sealed class TerminalControl : FrameworkElement
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
-        Focus();
-        Keyboard.Focus(this);
         var position = e.GetPosition(this);
         var row = (int)(position.Y / _cellHeight);
-        var col = (int)(position.X / _cellWidth);
-
         if (row >= _rows)
         {
-            _caret = CaretFromX(position.X);
-            ClearSelection();
+            // Clicks on the input bar are handled by the input TextBox child (caret/selection/IME).
+            return;
         }
-        else if (row >= 0)
+
+        if (!_inputBox.IsKeyboardFocused)
+        {
+            _inputBox.Focus();
+        }
+
+        var col = (int)(position.X / _cellWidth);
+        if (row >= 0)
         {
             _selecting = true;
             _selectionAnchor = new CellPos(_buffer.ViewTop + row, col);
             _selectionFocus = _selectionAnchor;
         }
 
-        _caretOn = true;
         InvalidateVisual();
     }
 
@@ -1008,25 +1300,6 @@ public sealed class TerminalControl : FrameworkElement
         e.Handled = true;
     }
 
-    private int CaretFromX(double x)
-    {
-        var target = (int)(x / _cellWidth);
-        var text = _input.ToString();
-        var width = 0;
-        for (var i = 0; i < text.Length; i++)
-        {
-            var cellWidth = CharWidth.Of(text[i]);
-            if (width + cellWidth / 2 >= target)
-            {
-                return i;
-            }
-
-            width += cellWidth;
-        }
-
-        return text.Length;
-    }
-
     private SolidColorBrush Brush(uint color, byte alpha = 0xFF)
     {
         var key = ((uint)alpha << 24) | (color & 0xFFFFFF);
@@ -1043,6 +1316,19 @@ public sealed class TerminalControl : FrameworkElement
         brush.Freeze();
         _brushes[key] = brush;
         return brush;
+    }
+
+    private Pen UnderlinePen(uint color)
+    {
+        if (_pens.TryGetValue(color, out var cached))
+        {
+            return cached;
+        }
+
+        var pen = new Pen(Brush(color), 1);
+        pen.Freeze();
+        _pens[color] = pen;
+        return pen;
     }
 
     private readonly record struct CellPos(int Row, int Col) : IComparable<CellPos>

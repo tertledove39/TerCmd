@@ -5,7 +5,7 @@
         WindowStyle="None"
         ResizeMode="NoResize"
         AllowsTransparency="True"
-        Background="#E60A0E14"
+        Background="#00000000"
         Topmost="True"
         ShowInTaskbar="False"
         WindowStartupLocation="Manual"

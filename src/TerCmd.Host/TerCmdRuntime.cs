@@ -13,6 +13,8 @@ public sealed class TerCmdSessionContext
 
     public required Action<string> AiDelta { get; init; }
 
+    public Action? FlushPending { get; set; }
+
     public CancellationToken ExecutionCancellation { get; set; }
 }
 

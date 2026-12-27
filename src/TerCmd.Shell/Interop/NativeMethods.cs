@@ -140,4 +140,40 @@ internal static class NativeMethods
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool UnregisterHotKey(IntPtr window, int id);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern int GetClassName(IntPtr window, StringBuilder className, int maxCount);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CompositionForm
+    {
+        public int Style;
+        public NativePoint CurrentPos;
+        public NativeRect Area;
+    }
+
+    [DllImport("imm32.dll")]
+    public static extern IntPtr ImmGetContext(IntPtr window);
+
+    [DllImport("imm32.dll")]
+    public static extern bool ImmReleaseContext(IntPtr window, IntPtr imc);
+
+    [DllImport("imm32.dll")]
+    public static extern bool ImmSetCompositionWindow(IntPtr imc, ref CompositionForm form);
 }
