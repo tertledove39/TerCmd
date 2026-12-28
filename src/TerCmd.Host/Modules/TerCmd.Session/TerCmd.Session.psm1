@@ -220,4 +220,66 @@ function term {
     Write-Output ($esc + "[36m已在终端窗口运行：" + $esc + "[0m" + ($Command -join ' ') + "  （目录：$cwd）")
 }
 
-Export-ModuleMember -Function @('tools', 'reload-path', 'term')
+function vim {
+    [CmdletBinding()]
+    param([Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Rest)
+    term vim @Rest
+}
+
+function vi {
+    [CmdletBinding()]
+    param([Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Rest)
+    term vim @Rest
+}
+
+function nvim {
+    [CmdletBinding()]
+    param([Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Rest)
+    term nvim @Rest
+}
+
+function script:Resolve-EditorPaths {
+    param([string[]]$Paths, [switch]$MustExist)
+    $cwd = (Get-Location).ProviderPath
+    $fulls = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in @($Paths)) {
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        $full = if ([System.IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $cwd $p }
+        if ($MustExist -and -not (Test-Path -LiteralPath $full)) {
+            Write-Error "找不到文件：$p"
+            continue
+        }
+        $fulls.Add([System.IO.Path]::GetFullPath($full))
+    }
+    return $fulls.ToArray()
+}
+
+function notepad {
+    <#
+    .SYNOPSIS
+    用记事本打开文件（不阻塞终端）；例：notepad notes.txt；不带参数则打开空记事本。
+    #>
+    [CmdletBinding()]
+    param([Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Path)
+    $exe = Get-Command -Name 'notepad.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $exe) { throw '未找到 notepad.exe。' }
+    $fulls = Resolve-EditorPaths -Paths $Path -MustExist
+    $argLine = ($fulls | ForEach-Object { Format-CliArg $_ }) -join ' '
+    Start-Process -FilePath $exe.Source -ArgumentList $argLine
+}
+
+function gvim {
+    <#
+    .SYNOPSIS
+    用图形版 Vim（gVim）打开文件（不阻塞终端）；例：gvim notes.md；不带参数则打开空白 gVim。
+    #>
+    [CmdletBinding()]
+    param([Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Path)
+    $exe = Get-Command -Name 'gvim.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $exe) { throw '未找到 gvim.exe。请安装：winget install vim.vim' }
+    $fulls = Resolve-EditorPaths -Paths $Path
+    $argLine = ($fulls | ForEach-Object { Format-CliArg $_ }) -join ' '
+    Start-Process -FilePath $exe.Source -ArgumentList $argLine
+}
+
+Export-ModuleMember -Function @('tools', 'reload-path', 'term', 'vim', 'vi', 'nvim', 'notepad', 'gvim')

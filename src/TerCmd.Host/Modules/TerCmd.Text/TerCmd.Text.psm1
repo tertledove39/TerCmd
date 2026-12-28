@@ -209,8 +209,30 @@ function edit {
             Write-Output ("$esc[32m已写入：$full$esc[0m（UTF-8，$(($write -split "`n").Count - 1) 行）")
         }
 
-        if (-not $NoOpen) { Open-TerCmdPath -Path $full }
+        if (-not $NoOpen) { Open-WithEditor -Path $full }
     }
+}
+
+function script:Open-WithEditor {
+    param([string]$Path)
+    $editor = $env:TERCMD_EDITOR
+    if (-not [string]::IsNullOrWhiteSpace($editor)) {
+        $name = $editor.Trim().ToLowerInvariant()
+        switch -Regex ($name) {
+            '^(vim|vi)$' { term vim $Path; return }
+            '^nvim$' { term nvim $Path; return }
+            '^nano$' { term nano $Path; return }
+            default {
+                $cmd = Get-Command -Name $editor.Trim() -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($cmd) {
+                    Start-Process -FilePath $cmd.Source -ArgumentList ('"' + $Path + '"')
+                    return
+                }
+                Write-Warning "TERCMD_EDITOR 指定的编辑器 '$editor' 未找到，改用文件的默认关联程序。"
+            }
+        }
+    }
+    Open-TerCmdPath -Path $Path
 }
 
 Export-ModuleMember -Function @('read', 'edit')

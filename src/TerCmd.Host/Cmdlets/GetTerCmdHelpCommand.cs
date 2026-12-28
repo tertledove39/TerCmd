@@ -165,11 +165,12 @@ public sealed class GetTerCmdHelpCommand : PSCmdlet
         WriteObject("  批处理    find *.png | img-resize -MaxWidth 1600        # 默认只输出预览表格，不改文件");
         WriteObject("            find *.png | img-resize -MaxWidth 1600 -Apply  # 确认后加 -Apply 才执行");
         WriteObject("            find *.md | doc-convert docx -Apply          # Word/PDF/图片等：help 查看对应命令");
-        WriteObject("  文档      read README.md                        # 终端里读 md（标题/加粗/代码/列表着色）");
+        WriteObject("  编辑      edit README.md                       # 用默认编辑器打开（.md→花笺 / .txt→记事本 等）");
+        WriteObject("            vim README.md                        # Vim 编辑（新终端窗口；notepad / code / gvim 直接可用）");
+        WriteObject("            code README.md                       # VS Code；notepad notes.txt 记事本；gvim 亦可");
+        WriteObject("            read README.md                       # 终端里读 md（标题/加粗/代码/列表着色）");
         WriteObject("            read notes.txt -Tail 30              # 看 txt 末尾 30 行（-First N / -All / -Raw）");
-        WriteObject("            edit notes.md -Template              # 新建 md（标题模板）并用默认编辑器打开");
-        WriteObject("            edit todo.txt -Content \"内容\" -NoOpen  # 只创建/写入，不离开终端");
-        WriteObject("            edit README.md                       # 已存在：直接用默认编辑器打开");
+        WriteObject("            edit todo.txt -Content \"内容\" -NoOpen  # 仅脚本/管道写文件时用（不打开编辑器）");
         WriteObject("            term vim notes.md                    # vim / less / python 等交互程序：在独立终端窗口运行");
         WriteObject("  AI        Get-ChildItem | ai \"总结这个目录\" -As @{ Summary='string'; FileCount='int' }");
         WriteObject("  任务      task2 新建标签页 · task-list 看列表 · task1 切回 · task-close 关闭");
@@ -374,24 +375,26 @@ public sealed class GetTerCmdHelpCommand : PSCmdlet
             "长文本用 PageUp/PageDown、滚轮回看；文件超过 600 行会提示如何继续。",
         ],
         ["edit"] = [
-            "在终端里新建 / 写入 / 打开文本或 Markdown（UTF-8 无 BOM）：",
-            "  edit notes.txt                         # 不存在则创建空文件并用默认编辑器打开",
-            "  edit 笔记.md -Template                  # 新建 md 并写入 \"# 笔记\" 标题模板",
-            "  edit notes.md -Content \"# 标题`n正文\"     # 新建并写入内容（已存在需 -Force 才能覆盖）",
-            "  edit todo.txt -Content \"买牛奶\" -NoOpen   # 只写入，不离开终端",
+            "日常编辑：直接 edit <文件> 用默认编辑器打开（按文件关联：.md→花笺、.txt→记事本 等），不写内容、纯打开。",
+            "  edit README.md                 # 用默认编辑器打开",
+            "  vim README.md                  # Vim（独立终端窗口；需已装 vim：winget install vim.vim）",
+            "  gvim README.md                 # 图形版 Vim；notepad notes.txt 记事本；code notes.md VS Code",
+            "  $env:TERCMD_EDITOR = 'code'    # 让 edit 改用指定编辑器（vim/nvim/code/notepad/任意 exe 名）",
+            "注意：下面这些只用于脚本 / 管道写文件，不是日常编辑方式：",
+            "  edit notes.md -Template                # 新建 md + 标题模板并打开",
+            "  edit todo.txt -Content \"买牛奶\" -NoOpen  # 只写入，不打开编辑器",
             "  \"第一行\",\"第二行\" | edit list.txt -NoOpen  # 从管道写入",
-            "  edit README.md                         # 已存在：直接用默认编辑器打开",
+            "  edit notes.md -Content \"...\" -Force    # 覆盖已有文件",
             "也完全兼容 PowerShell 原生写法：cat/Get-Content 读、Set-Content、'>' 重定向、notepad、code 等。",
         ],
         ["term"] = [
             "把需要真实控制台的交互程序交给新的系统终端窗口（Windows Terminal）运行：",
-            "  term vim README.md         # 用 Vim 编辑（需已安装：winget install vim.vim）",
-            "  term nvim .                # Neovim（winget install Neovim.Neovim）",
-            "  term less notes.txt        # 分页查看（Git 自带 less）",
-            "  term python                # 交互式 Python；term pwsh 新开 PowerShell 窗口",
+            "  vim README.md              # 等价于 term vim README.md（vim / vi / nvim 已内置直通）",
+            "  gvim README.md             # 图形版 Vim（直接窗口，不在终端里）",
+            "  term less notes.txt        # 分页查看；term python 交互式 Python；term pwsh 新窗口",
             "工作目录沿用当前目录；新窗口获得焦点后 TerCmd 自动隐藏到后台，关闭窗口后按 ~~ 回来。",
-            "说明：TerCmd 自身是行式输出终端（颜色/表格/宽字符），不是全屏 VT100 模拟器，所以 vim 这类全屏 TUI 不能在嵌入输入行里跑；要用全屏终端请用 term。",
-            "简单编辑也可以直接 edit <文件>（图形编辑器）、code <文件> 或 notepad <文件>。",
+            "说明：TerCmd 自身是行式输出终端（颜色/表格/宽字符），不是全屏 VT100 模拟器，所以 vim 这类全屏 TUI 不能在嵌入输入行里跑；用 vim/term 即可。",
+            "简单编辑也可以直接 edit <文件>、code <文件>、notepad <文件>、gvim <文件>。",
         ],
         ["fd"] = [
             "fd 是快速文件/目录查找工具（默认是正则）。TerCmd 里更省心的是 file-search <关键字>（输出表格、可 open 1）。",

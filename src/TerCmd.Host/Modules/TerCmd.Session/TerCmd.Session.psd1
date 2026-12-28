@@ -9,5 +9,10 @@
         'tools'
         'reload-path'
         'term'
+        'vim'
+        'vi'
+        'nvim'
+        'notepad'
+        'gvim'
     )
 }

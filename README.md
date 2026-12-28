@@ -251,32 +251,41 @@ net-download https://example.com/a.zip -Apply
 
 ### 文本与 Markdown（`read` / `edit`，无需外部工具）
 
+**日常编辑直接打开编辑器**（不需要任何 `-Content` 参数）：
+
 ```powershell
-read README.md                 # 终端里读 md：标题/加粗/行内代码/列表/引用/代码块着色
-read notes.txt                 # txt 原样显示（UTF-8 / UTF-16 自动识别）
-read app.log -Tail 40          # 看末尾 40 行（-First 50 看开头；默认最多 600 行，-All 全部；-Raw 不渲染）
-edit notes.md -Template        # 新建 md（写入标题模板）并用默认编辑器打开
-edit todo.txt -Content "买牛奶" -NoOpen     # 只创建/写入，不离开终端（已存在需 -Force 覆盖）
-"第一行","第二行" | edit list.txt -NoOpen   # 从管道写入
-edit README.md                 # 已存在：直接用默认编辑器打开（-NoOpen 只创建/写入）
+edit README.md          # 用默认编辑器打开（按文件关联：.md→花笺、.txt→记事本 等）
+vim README.md           # Vim（独立终端窗口；vim / vi / nvim 直接可用）
+gvim README.md          # 图形版 Vim；也可以 code README.md（VS Code）、notepad notes.txt
+read README.md          # 只在终端里查看（md 着色；-First/-Tail/-All/-Raw）
+$env:TERCMD_EDITOR = 'code'   # 让 edit 改用指定编辑器（vim/nvim/code/notepad/任意 exe）
 ```
 
-也完全兼容 PowerShell 原生写法：`cat` / `Get-Content` 读取、`Set-Content`、`>` 重定向、`notepad file.txt`、`code file.md` 等。`edit` 默认不会覆盖已有文件（覆盖需 `-Force`）。
+`-Content` / `-NoOpen` / `-Template` 只在**脚本或管道批量写文件**时使用：
+
+```powershell
+edit notes.md -Template                     # 新建 md + 标题模板（并打开）
+edit todo.txt -Content "买牛奶" -NoOpen      # 只写入，不打开编辑器（已存在需 -Force 覆盖）
+"第一行","第二行" | edit list.txt -NoOpen    # 从管道写入
+```
+
+`read` 支持 `-First N` / `-Tail N` / `-MaxLines` / `-All` / `-Raw`，自动识别 UTF-8 / UTF-16。也完全兼容 PowerShell 原生写法（`cat` / `Set-Content` / `>` / `code` 等）。
 
 ### 用 vim 等交互式程序（`term`）
 
 TerCmd 的终端缓冲区是**行式渲染**（ANSI 颜色 / 表格 / 宽字符），不是 VT100 全屏模拟器，因此 vim/nvim/less/htop/ssh 这类需要真实控制台的程序不能在嵌入的输入行里运行。`term` 会把它们交给**新的系统终端窗口**（Windows Terminal）运行：
 
 ```powershell
-term vim README.md      # 需已安装：winget install vim.vim
-term nvim .             # winget install Neovim.Neovim
+vim README.md           # 直接可用（等价于 term vim README.md；需已安装：winget install vim.vim）
+nvim .                  # Neovim（winget install Neovim.Neovim）
 term less notes.txt
 term python             # 交互式 Python
 term pwsh               # 新开一个 PowerShell 窗口
 ```
 
-- 工作目录沿用当前目录；新窗口获得焦点后 TerCmd 自动隐藏到后台，关闭窗口后按 `~~` / `Ctrl+Alt+Space` 返回
-- 简单编辑继续用 `edit <file>`（默认图形编辑器）、`code <file>`、`notepad <file>` 或 `read <file>` 阅读
+- `vim` / `vi` / `nvim` / `gvim` / `notepad` 已内置为直接的编辑命令（`gvim`、`notepad` 不阻塞终端；`code <文件>` 用 VS Code）
+- 工作目录沿用当前目录；新终端窗口获得焦点后 TerCmd 自动隐藏到后台，关闭窗口后按 `~~` / `Ctrl+Alt+Space` 返回
+- 简单编辑继续用 `edit <file>`（默认编辑器）或 `read <file>` 阅读
 - 工具缺失时 `term` 会给出安装提示（vim → `winget install vim.vim`，nvim → `winget install Neovim.Neovim`）
 
 ## 架构
