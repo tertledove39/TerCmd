@@ -661,6 +661,8 @@ public sealed class GetTerCmdHelpCommand : PSCmdlet
         WriteObject(string.Empty);
         WriteObject("【find 用法（本地搜索，兼容 Lertaro 语法子集）】");
         WriteObject("  find <查询> [-Path <根目录>] [-Depth 6] [-First 100] [-Files|-Folders] [-All]");
+        WriteObject("  默认跳过常见大目录（AppData、Windows、Program Files、ProgramData、node_modules、.git、.vs、.vscode、bin、obj、packages、Tencent Files 等）以保持速度；加 -All 连这些一起搜");
+        WriteObject("  搜索中按 Ctrl+C 可取消；只需要按名字快速找文件时优先用 file-search <关键字>（fd 引擎，更快）");
         WriteObject("  按上次结果的序号直接操作：open 1（打开）  reveal 1（定位）  pick 1（取出真实 FileSystemInfo，可继续管道）");
         WriteObject("  也可单步执行：find <查询> -Open [-Index 2]    find <查询> -Reveal [-Index 2]");
         WriteObject("  管道：find <查询> | Select-Object -First 1 | open    find <查询> | Select-Object -First 1 | reveal");

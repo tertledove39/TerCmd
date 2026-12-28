@@ -135,6 +135,8 @@ find README -Reveal          # 在资源管理器中定位
 find README | Select-Object -First 1 | open    # 管道方式（文件→默认程序；目录→进入目录）
 find README | Select-Object -First 1 | reveal  # 管道方式定位（Shell API；不可用时进入所在目录）
 find README | Get-Item       # 转成真实 FileInfo 继续管道
+# find 默认跳过 AppData / Windows / Program Files / node_modules / .git / .vs / .vscode / bin / obj 等大目录（快很多），
+# 需要连它们一起搜时加 -All；搜索中 Ctrl+C 可取消；只按文件名找文件优先用 file-search（fd，更快）
 
 # 目录与文件：open <目录> 直接进入该目录（等同 cd，不依赖资源管理器）；open <文件> 用默认程序打开。
 # 失焦自动隐藏：覆盖层失去焦点（Alt+Tab、点击其它窗口、打开外部程序）时自动退回后台，

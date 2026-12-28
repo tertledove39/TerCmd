@@ -17,14 +17,30 @@ namespace TerCmd.Host.Cmdlets;
 public sealed class FindTerCmdItemCommand : PSCmdlet
 {
     private static readonly Dictionary<string, string[]> Categories = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["doc"] = [".txt", ".md", ".log", ".doc", ".docx", ".rtf", ".odt", ".pdf", ".xls", ".xlsx", ".csv", ".ods", ".ppt", ".pptx", ".odp", ".epub", ".mobi", ".one", ".vsdx", ".vsd", ".wps", ".et", ".dps", ".tex", ".ini", ".conf"],
+    {        ["doc"] = [".txt", ".md", ".log", ".doc", ".docx", ".rtf", ".odt", ".pdf", ".xls", ".xlsx", ".csv", ".ods", ".ppt", ".pptx", ".odp", ".epub", ".mobi", ".one", ".vsdx", ".vsd", ".wps", ".et", ".dps", ".tex", ".ini", ".conf"],
         ["img"] = [".jpg", ".jpeg", ".png", ".jfif", ".gif", ".bmp", ".webp", ".svg", ".ico", ".tif", ".tiff", ".heic", ".heif", ".avif", ".raw", ".psd", ".ai", ".jxl"],
         ["video"] = [".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".mts", ".3gp", ".rmvb", ".rm", ".vob", ".ogv"],
         ["audio"] = [".mp3", ".wav", ".flac", ".aac", ".ogg", ".oga", ".m4a", ".wma", ".ape", ".opus", ".aiff", ".mid", ".midi", ".dsf", ".dff"],
         ["zip"] = [".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso", ".wim", ".esd"],
         ["app"] = [".exe", ".url", ".appref-ms", ".msi", ".msix", ".appx", ".bat", ".cmd", ".com"],
     };
+
+    /// <summary>Large / noisy directories skipped by default; -All includes them.</summary>
+    private static readonly HashSet<string> DefaultSkipDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AppData", "$Recycle.Bin", "System Volume Information", "Windows", "ProgramData",
+        "Program Files", "Program Files (x86)", "PerfLogs", "Recovery", "MSOCache",
+        "node_modules", ".git", ".vs", ".nuget", ".dotnet", ".vscode", ".cache", ".gradle", ".m2",
+        "bin", "obj", "packages", "__pycache__", "site-packages", ".venv", "venv", "Tencent Files",
+    };
+
+    private volatile bool _stopped;
+
+    protected override void StopProcessing()
+    {
+        _stopped = true;
+        base.StopProcessing();
+    }
 
     [Parameter(Position = 0, Mandatory = true, ValueFromRemainingArguments = true, HelpMessage = "Lertaro 风格查询")]
     public string[] Query { get; set; } = [];
@@ -78,12 +94,18 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
         }
 
         var scanned = 0;
+        var includeSkipped = All.IsPresent;
         IEnumerable<FileSystemInfo> Enumerate()
         {
             var queue = new Queue<(DirectoryInfo Dir, int Depth)>();
             queue.Enqueue((new DirectoryInfo(root), 0));
             while (queue.Count > 0)
             {
+                if (_stopped || Stopping)
+                {
+                    yield break;
+                }
+
                 var (directory, depth) = queue.Dequeue();
                 IEnumerable<FileSystemInfo> entries;
                 try
@@ -97,6 +119,11 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
 
                 foreach (var entry in entries)
                 {
+                    if (_stopped || Stopping)
+                    {
+                        yield break;
+                    }
+
                     scanned++;
                     if (scanned > 60000)
                     {
@@ -111,7 +138,8 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
                     }
 
                     if (entry is DirectoryInfo childDir &&
-                        (childDir.Attributes & (FileAttributes.ReparsePoint | FileAttributes.System)) == 0)
+                        (childDir.Attributes & (FileAttributes.ReparsePoint | FileAttributes.System)) == 0 &&
+                        (includeSkipped || !DefaultSkipDirectories.Contains(childDir.Name)))
                     {
                         queue.Enqueue((childDir, depth + 1));
                     }
@@ -124,6 +152,11 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
         {
             foreach (var info in Enumerate())
             {
+                if (_stopped || Stopping)
+                {
+                    return;
+                }
+
                 var name = info.Name;
                 var entry = info.FullName;
                 var isDirectory = info is DirectoryInfo;
