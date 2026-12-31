@@ -572,6 +572,14 @@ public sealed class FindTerCmdItemCommand : PSCmdlet
                     continue;
                 }
 
+                // Convenience: "*.pdf" / "*.png" behaves like the Lertaro extension filter ":.pdf" / ":.png".
+                if (token.Length > 2 && token.StartsWith("*.", StringComparison.Ordinal)
+                    && token[2..].All(ch => char.IsLetterOrDigit(ch)))
+                {
+                    result.AllowedExtensions.Add("." + token[2..].ToLowerInvariant());
+                    continue;
+                }
+
                 if (token.Contains('\\') || token.Contains('/'))
                 {
                     result.PathMode = token.Replace('/', '\\');

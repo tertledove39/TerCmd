@@ -308,6 +308,11 @@ TerCmd.Shell.exe (WPF 前端)  ──NamedPipe/JSON-RPC──►  TerCmd.Host.ex
 |---|
 | ![help](docs/screenshot-help.png) |
 
+## 开发过程报告与演示
+
+- [docs/AI-Development-Report.md](docs/AI-Development-Report.md)（Word 版：[docs/AI-Development-Report.docx](docs/AI-Development-Report.docx)）—— 记录与 AI 的主要交流信息、设计的不断完善过程、码主提出的改进想法与可实际运行的演示
+- `.\scripts\demo.ps1` 一键无界面演示（9 个环节，输出写入 [docs/demo-transcript.txt](docs/demo-transcript.txt)）；`scripts/build_report_docx.py` 可从 Markdown 重新生成 Word 版报告
+
 ## 后续路线
 
 - M4：`bg/fg/jobs`、`watch`、并行批处理、命令风险门（AI 建议命令必须先确认）
